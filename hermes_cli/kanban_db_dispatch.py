@@ -959,6 +959,12 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
                 conn=conn,
             )
         except Exception:
+            # A silently swallowed failure here defeats the whole point of this
+            # supervision layer: the operator would never learn a worker died.
+            # Log loudly rather than pass; this must never be a silent no-op.
+            _kb._log.exception(
+                "supervision: note_worker_lost failed for crashed worker task=%s pid=%s", tid, pid,
+            )
             pass
     # Outside the main txn: account each crash and maybe trip the breaker.
     auto_blocked = _account_crashes(conn, sweep.crash_details) if sweep.crash_details else []
