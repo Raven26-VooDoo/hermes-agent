@@ -65,6 +65,7 @@ def _claimed_review(
         conn,
         task_id,
         ttl_seconds=ttl_seconds,
+        reviewer_actor="reviewer",
     )
     assert review is not None
     return task_id, review
@@ -99,7 +100,7 @@ def test_same_card_review_supports_changes_and_approval_without_block_loop(conn)
     assert implementation_run.summary == "Implementation and focused tests are ready."
     assert implementation_run.metadata == {"commit": "abc123"}
 
-    review = kb.claim_review_task(conn, task_id, claimer="reviewer:1")
+    review = kb.claim_review_task(conn, task_id, claimer="reviewer:1", reviewer_actor="reviewer")
     assert review is not None
     assert kb.request_changes(
         conn,
@@ -132,7 +133,7 @@ def test_same_card_review_supports_changes_and_approval_without_block_loop(conn)
     assert awaiting_rereview is not None
     assert awaiting_rereview.status == "review"
     assert awaiting_rereview.assignee == "reviewer"
-    review_2 = kb.claim_review_task(conn, task_id, claimer="reviewer:2")
+    review_2 = kb.claim_review_task(conn, task_id, claimer="reviewer:2", reviewer_actor="reviewer")
     assert review_2 is not None
     assert review_2.assignee == "reviewer"
     review_run = kb.latest_run(conn, task_id)
@@ -226,7 +227,7 @@ def test_review_changes_reapply_parent_gate(conn):
         summary="Ready for review.",
         expected_run_id=implementation.current_run_id,
     )
-    review = kb.claim_review_task(conn, task_id, claimer="reviewer:1")
+    review = kb.claim_review_task(conn, task_id, claimer="reviewer:1", reviewer_actor="reviewer")
     assert review is not None
     conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (parent_id,))
     conn.commit()
@@ -294,7 +295,7 @@ def test_request_changes_fails_closed_on_malformed_review_provenance(
         (bad_payload, task_id),
     )
     conn.commit()
-    review = kb.claim_review_task(conn, task_id, claimer="reviewer:1")
+    review = kb.claim_review_task(conn, task_id, claimer="reviewer:1", reviewer_actor="reviewer")
     assert review is not None
 
     ok, detail = kb.request_changes(
@@ -442,7 +443,7 @@ def test_review_dependency_wait_reenters_review_after_parent_finishes(conn) -> N
         reviewer="reviewer",
         expected_run_id=implementation.current_run_id,
     )
-    review = kb.claim_review_task(conn, task_id)
+    review = kb.claim_review_task(conn, task_id, reviewer_actor="reviewer")
     assert review is not None
     with kb.write_txn(conn):
         conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (parent_id,))
@@ -516,7 +517,7 @@ def test_goal_run_status_is_bound_to_original_run(conn) -> None:
         reviewer="reviewer",
         expected_run_id=implementation.current_run_id,
     )
-    review = kb.claim_review_task(conn, task_id)
+    review = kb.claim_review_task(conn, task_id, reviewer_actor="reviewer")
     assert review is not None
     assert kb.goal_run_status(
         conn, task_id, implementation.current_run_id
@@ -676,7 +677,7 @@ def test_review_transitions_preserve_consecutive_failures(conn) -> None:
     )
     assert _failures(conn, task_id) == 1  # request_review preserved it
 
-    review = kb.claim_review_task(conn, task_id)
+    review = kb.claim_review_task(conn, task_id, reviewer_actor="reviewer")
     assert review is not None
     assert kb.request_changes(
         conn, task_id, reason="needs fixes",

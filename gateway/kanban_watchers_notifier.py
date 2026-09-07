@@ -183,7 +183,16 @@ class _Collector:
             thread_id=sub.get("thread_id") or "", kinds=TERMINAL_KINDS,
         )
         if not events:
-            return None
+            try:
+                from supervision.incident_pipeline import has_pending_outbox
+                pending = has_pending_outbox(conn, sub["task_id"])
+            except Exception:
+                pending = False
+            if not pending:
+                return None
+            # Live subscription + pending incident outbox: deliver even when
+            # there is no terminal task_event this tick. Cursor stays put.
+            cursor = old_cursor
         task = self.kb.get_task(conn, sub["task_id"])
         logger.debug("kanban notifier: claimed %d event(s) for %s on board %s cursor %s→%s",
                      len(events), sub["task_id"], slug, old_cursor, cursor)
@@ -529,6 +538,37 @@ class _KanbanNotification:
                 return False
         return True
 
+    async def _deliver_supervision_incidents(self) -> None:
+        """Drain the C2-board outbox through this live kanban_notify_subs row."""
+        try:
+            from supervision.runtime import (
+                acknowledge_claimed,
+                drain_outbox_for_task,
+                format_incident_message,
+            )
+        except Exception:
+            return
+        rows = drain_outbox_for_task(self.task_id, self.sub, board=self.board_slug)
+        if not rows:
+            return
+        for row in rows:
+            if str(row.get("task_id")) != str(self.task_id):
+                continue
+            msg = format_incident_message(row, title=self.title)
+            try:
+                class _Incident:
+                    kind = "status"
+                    payload = {"status": row.get("cause"), "summary": msg}
+                await self._send_event(_Incident(), msg)
+                acknowledge_claimed(row, self.sub, board=self.board_slug)
+                self.clear_failures()
+            except Exception as exc:
+                logger.warning(
+                    "kanban notifier: supervision incident delivery failed for %s: %s",
+                    self.task_id, exc,
+                )
+                return
+
     async def deliver(self) -> None:
         try:
             self.plat = self.platform_cls(self.platform_str)
@@ -551,6 +591,7 @@ class _KanbanNotification:
 
         if not await self._send_pings():
             return
+        await self._deliver_supervision_incidents()
         # All text pings delivered (or skipped for non-push / wake-only).
         self.build_wake_text()
         wake_kinds, is_push = self.wake_kinds, self.is_push_adapter

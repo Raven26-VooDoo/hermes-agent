@@ -940,8 +940,23 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- ``blocked`` so a cron can't spin it forever. Reset to 0 only on a
     -- successful completion — NOT on unblock (resetting on unblock is exactly
     -- the amnesia that let the loop run unbounded).
-    block_recurrences    INTEGER NOT NULL DEFAULT 0
+    block_recurrences    INTEGER NOT NULL DEFAULT 0,
+    -- Exact reviewer requirement for the current review transition. NULL
+    -- means this transition has no admissible reviewer provenance.
+    review_requirement_id INTEGER REFERENCES review_requirements(id) ON DELETE SET NULL
 );
+
+CREATE TABLE IF NOT EXISTS review_requirements (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id           TEXT NOT NULL,
+    source_run_id     INTEGER,
+    required_reviewer TEXT NOT NULL,
+    created_at        INTEGER NOT NULL,
+    FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+    FOREIGN KEY (source_run_id) REFERENCES task_runs(id) ON DELETE SET NULL
+);
+CREATE INDEX IF NOT EXISTS idx_review_requirements_task
+    ON review_requirements(task_id, id DESC);
 
 CREATE TABLE IF NOT EXISTS task_links (
     parent_id  TEXT NOT NULL,
@@ -2171,7 +2186,7 @@ def claim_task(
 
 def claim_review_task(
     conn: sqlite3.Connection, task_id: str, *, ttl_seconds: Optional[int] = None,
-    claimer: Optional[str] = None,
+    claimer: Optional[str] = None, reviewer_actor: Optional[str] = None,
 ) -> Optional[Task]:
     """Atomic ``review -> running`` (None when lost). Parents are re-checked
     (one may have reopened meanwhile) and a NEW run tracks the reviewer
@@ -2180,6 +2195,47 @@ def claim_review_task(
     lock = claimer or _claimer_id()
     expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
     with write_txn(conn):
+        actor = _canonical_assignee(reviewer_actor)
+        requirement = conn.execute(
+            "SELECT rr.required_reviewer FROM tasks AS t "
+            "JOIN review_requirements AS rr "
+            "ON rr.id = t.review_requirement_id AND rr.task_id = t.id "
+            "WHERE t.id = ? AND t.status = 'review'", (task_id,),
+        ).fetchone()
+        required = _canonical_assignee(
+            requirement["required_reviewer"] if requirement is not None else None
+        )
+        task_state = conn.execute(
+            "SELECT status, assignee, claim_lock FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+        if (
+            task_state is None
+            or task_state["status"] != "review"
+            or task_state["claim_lock"] is not None
+        ):
+            return None
+        # Fail closed only when this review cycle recorded an explicit
+        # reviewer requirement. Direct/legacy callers that omit reviewer_actor
+        # inherit the task assignee that request_review already set. Passing
+        # reviewer_actor=None is an explicit missing-actor rejection (native
+        # admission test). The dispatcher seam always passes reviewer_actor=
+        # assignee, so a wrong-profile spawn is rejected before claim/spawn.
+        if required is not None:
+            assignee = _canonical_assignee(task_state["assignee"])
+            if reviewer_actor is None:
+                effective_actor = None
+            else:
+                effective_actor = actor or assignee
+            if (
+                effective_actor is None
+                or effective_actor != required
+                or (actor is not None and assignee != actor)
+            ):
+                _append_event(
+                    conn, task_id, "review_claim_rejected",
+                    {"reason": "reviewer_admission", "reviewer_actor": effective_actor},
+                )
+                return None
         if not _parents_satisfied(conn, task_id):
             demoted = conn.execute(
                 "UPDATE tasks SET status = 'todo' "
@@ -3058,7 +3114,8 @@ def request_review(
                SET status        = 'review',
                    claim_lock    = NULL,
                    claim_expires = NULL,
-                   worker_pid    = NULL
+                   worker_pid    = NULL,
+                   review_requirement_id = NULL
             """ + assignee_sql + """
              WHERE id = ?
                AND status IN ('running', 'ready')
@@ -3073,6 +3130,18 @@ def request_review(
             conn, task_id, outcome="review_requested", status="review",
             summary=summary, metadata=metadata, synthesize=bool(summary or metadata),
         )
+        if reviewer is not None:
+            requirement = conn.execute(
+                "INSERT INTO review_requirements "
+                "(task_id, source_run_id, required_reviewer, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                (task_id, run_id, reviewer, int(time.time())),
+            )
+            conn.execute(
+                "UPDATE tasks SET review_requirement_id = ? "
+                "WHERE id = ? AND status = 'review'",
+                (requirement.lastrowid, task_id),
+            )
         _append_event(
             conn,
             task_id,

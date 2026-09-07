@@ -135,11 +135,12 @@ def test_repeated_review_requests_never_triage(kanban_home: Path) -> None:
             # Executor claims (ready->running or review->running) and finishes
             # with a review request. claim_review_task handles review->running.
             task = kb.get_task(conn, tid)
+            assert task is not None
             if task.status == "ready":
                 kb.claim_task(conn, tid)
             else:
                 assert task.status == "review"
-                claimed = kb.claim_review_task(conn, tid)
+                claimed = kb.claim_review_task(conn, tid, reviewer_actor=task.assignee)
                 assert claimed is not None
 
             run_id = kb.get_task(conn, tid).current_run_id
@@ -239,7 +240,7 @@ def test_request_review_malformed_provenance_gets_distinct_reason(
             conn, tid, summary="v1", reviewer="reviewer",
             expected_run_id=claimed.current_run_id,
         )
-        review = kb.claim_review_task(conn, tid)
+        review = kb.claim_review_task(conn, tid, reviewer_actor="reviewer")
         assert review is not None
         assert kb.request_changes(
             conn, tid, reason="fix", expected_run_id=review.current_run_id,

@@ -945,6 +945,27 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
     ``_last_rate_limited`` attribute (the return stays crashed-only).
     """
     sweep = _reclaim_dead_workers(conn)
+    for tid, pid, claimer, _protocol_violation, _error_text in sweep.crash_details:
+        try:
+            from supervision.runtime import note_worker_lost
+            run_row = conn.execute(
+                "SELECT current_run_id FROM tasks WHERE id = ?", (tid,),
+            ).fetchone()
+            run_id = str(run_row[0] if run_row and run_row[0] is not None else pid)
+            note_worker_lost(
+                task_id=tid,
+                run_id=run_id,
+                event_id=f"worker-{tid}-{run_id}",
+                conn=conn,
+            )
+        except Exception:
+            # A silently swallowed failure here defeats the whole point of this
+            # supervision layer: the operator would never learn a worker died.
+            # Log loudly rather than pass; this must never be a silent no-op.
+            _kb._log.exception(
+                "supervision: note_worker_lost failed for crashed worker task=%s pid=%s", tid, pid,
+            )
+            pass
     # Outside the main txn: account each crash and maybe trip the breaker.
     auto_blocked = _account_crashes(conn, sweep.crash_details) if sweep.crash_details else []
     # Side-channel attributes keep the public ``list[str]`` return stable;
@@ -1547,8 +1568,12 @@ def _dispatch_lane_task(
         result.spawned.append((task_id, assignee, ""))
         _count_spawn(assignee)
         return True
-    claim = _kb.claim_review_task if lane == "review" else _kb.claim_task
-    claimed = claim(conn, task_id, ttl_seconds=ttl_seconds)
+    if lane == "review":
+        claimed = _kb.claim_review_task(
+            conn, task_id, ttl_seconds=ttl_seconds, reviewer_actor=assignee,
+        )
+    else:
+        claimed = _kb.claim_task(conn, task_id, ttl_seconds=ttl_seconds)
     if claimed is None:
         return False
     try:
@@ -1576,6 +1601,18 @@ def _dispatch_lane_task(
         pid = _call_spawn_fn(spawn_fn if spawn_fn is not None else _default_spawn, claimed, str(workspace), board)
         if pid:
             _set_worker_pid(conn, claimed.id, int(pid))
+            try:
+                from supervision.runtime import spawn_independent_detector
+                spawn_independent_detector(
+                    task_id=claimed.id,
+                    run_id=str(claimed.current_run_id or pid),
+                    worker_pid=int(pid),
+                    board=board,
+                    conn=conn,
+                )
+            except Exception:
+                logger = __import__("logging").getLogger(__name__)
+                logger.exception("supervision: independent detector spawn failed for %s", claimed.id)
         # Fires AFTER the PID (when reported) is durably persisted. Best-effort.
         _kb._fire_worker_spawned_hook(conn, claimed, str(workspace), pid, board=board)
         # consecutive_failures is deliberately NOT reset here: resetting on
