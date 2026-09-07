@@ -828,6 +828,8 @@ def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
 
 def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
     """Add columns introduced after v1 to legacy DBs (called via ``init_db``)."""
+    _migrate_review_requirement_pointer(conn)
+    _migrate_supervision_ledger(conn)
     cols = _column_names(conn, "tasks")
     for name, ddl in _EARLY_TASK_COLUMNS:
         if name not in cols:
@@ -901,6 +903,38 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
         conn.execute("UPDATE task_events SET kind = ? WHERE kind = ?", (new, old))
 
     _rebuild_drifted_tables(conn)
+
+
+def _migrate_review_requirement_pointer(conn: sqlite3.Connection) -> None:
+    """Add the current-review pointer atomically without fabricating provenance.
+
+    Existing review rows remain NULL and therefore fail closed; neither the
+    assignee nor historical review events are trusted as authorisation.
+    """
+    if "review_requirement_id" in _column_names(conn, "tasks"):
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if "review_requirement_id" not in _column_names(conn, "tasks"):
+            conn.execute(
+                "ALTER TABLE tasks ADD COLUMN review_requirement_id INTEGER "
+                "REFERENCES review_requirements(id) ON DELETE SET NULL"
+            )
+        conn.execute("COMMIT")
+    except Exception:
+        with contextlib.suppress(sqlite3.OperationalError):
+            conn.execute("ROLLBACK")
+        raise
+
+
+def _migrate_supervision_ledger(conn: sqlite3.Connection) -> None:
+    """Install incident-ledger tables into the existing board DB.
+
+    VooDoo 2026-09-07: no separate incident DB, no approved_routes table.
+    Route approval is a live kanban_notify_subs row.
+    """
+    from supervision.incident_pipeline import LEDGER_SCHEMA
+    conn.executescript(LEDGER_SCHEMA)
 
 
 def _backfill_legacy_inflight_runs(conn: sqlite3.Connection) -> None:

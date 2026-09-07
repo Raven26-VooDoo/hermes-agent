@@ -1,0 +1,216 @@
+"""Native production supervisor: independent detector + kanban_notify_subs delivery.
+
+Replaces the ad hoc mission-watcher scripts. Ledger tables live in the C2
+board DB. Delivery stays disarmed until a live kanban_notify_subs row matches
+the claimed route. No separate incident DB. No approved_routes table.
+"""
+from __future__ import annotations
+
+import logging
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+logger = logging.getLogger(__name__)
+
+_DETECTOR_CHILDREN: dict[str, subprocess.Popen] = {}
+_DETECTOR_CURSOR = 1
+
+
+def board_db_path(board: Optional[str] = None) -> Path:
+    from hermes_cli.kanban_db import kanban_db_path
+    from supervision.incident_pipeline import DEFAULT_BOARD
+    return Path(kanban_db_path(board=board or DEFAULT_BOARD))
+
+
+def ingest_event(
+    *,
+    source: str,
+    cursor: int,
+    task_id: str,
+    run_id: str,
+    event_id: str,
+    cause: str,
+    board: Optional[str] = None,
+    db_path: Optional[Path] = None,
+) -> dict:
+    from supervision.incident_pipeline import ingest
+    path = Path(db_path) if db_path is not None else board_db_path(board)
+    return ingest(
+        path,
+        {
+            "source": source,
+            "cursor": int(cursor),
+            "task_id": str(task_id),
+            "run_id": str(run_id),
+            "event_id": str(event_id),
+            "cause": str(cause),
+        },
+    )
+
+
+def _process_start(pid: int) -> Optional[str]:
+    from supervision.independent_detector import process_start_identity
+    return process_start_identity(pid)
+
+
+def spawn_independent_detector(
+    *,
+    task_id: str,
+    run_id: str,
+    worker_pid: int,
+    board: Optional[str] = None,
+    db_path: Optional[Path] = None,
+    conn: Any = None,
+) -> Optional[int]:
+    """Start a separate-process-group detector for one worker. Best-effort.
+
+    Fail-closed: missing identity or spawn error never blocks the worker.
+    Ledger path is the live board DB (from ``conn`` / ``db_path``), never a
+    default c2 file guessed from HOME.
+    """
+    if not worker_pid or worker_pid <= 0:
+        return None
+    key = f"{task_id}:{run_id}"
+    existing = _DETECTOR_CHILDREN.get(key)
+    if existing is not None and existing.poll() is None:
+        return existing.pid
+    worker_start = _process_start(int(worker_pid))
+    if not worker_start:
+        logger.debug("supervision: worker %s has no start identity; detector not spawned", worker_pid)
+        return None
+    if db_path is None and conn is not None:
+        from supervision.incident_pipeline import db_path_from_conn
+        db_path = db_path_from_conn(conn)
+    resolved = Path(db_path) if db_path is not None else board_db_path(board)
+    sandbox_root = resolved.parent
+    ready = sandbox_root / f".detector-ready-{task_id}-{run_id}"
+    detector_src = Path(__file__).resolve().parent / "independent_detector.py"
+    observer_pid = os.getpid()
+    observer_start = _process_start(observer_pid) or "unknown"
+    try:
+        env = os.environ.copy()
+        repo_root = str(Path(__file__).resolve().parent.parent)
+        env["PYTHONPATH"] = repo_root + os.pathsep + env.get("PYTHONPATH", "")
+        child = subprocess.Popen(
+            [
+                sys.executable, "-B", str(detector_src),
+                "--sandbox-root", str(sandbox_root),
+                "--ledger-db", str(resolved),
+                "--task-id", str(task_id),
+                "--run-id", str(run_id),
+                "--event-id", f"worker-{task_id}-{run_id}",
+                "--observer-pid", str(observer_pid),
+                "--observer-start", observer_start,
+                "--worker-pid", str(int(worker_pid)),
+                "--worker-start", worker_start,
+                "--ready-file", str(ready),
+                "--interval", "0.1",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            env=env,
+        )
+    except OSError as exc:
+        logger.warning("supervision: independent detector spawn failed for %s: %s", task_id, exc)
+        return None
+    _DETECTOR_CHILDREN[key] = child
+    return child.pid
+
+
+def note_worker_lost(
+    *,
+    task_id: str,
+    run_id: str,
+    event_id: str,
+    board: Optional[str] = None,
+    db_path: Optional[Path] = None,
+    conn: Any = None,
+) -> None:
+    global _DETECTOR_CURSOR
+    if db_path is None and conn is not None:
+        from supervision.incident_pipeline import db_path_from_conn
+        db_path = db_path_from_conn(conn)
+    try:
+        ingest_event(
+            source=f"dispatcher:{task_id}:{run_id}:{os.getpid()}",
+            cursor=_DETECTOR_CURSOR,
+            task_id=task_id,
+            run_id=str(run_id),
+            event_id=event_id,
+            cause="worker_lost",
+            board=board,
+            db_path=db_path,
+        )
+        _DETECTOR_CURSOR += 1
+    except Exception:
+        logger.exception("supervision: failed to ingest worker_lost for %s", task_id)
+
+
+def route_for_sub(sub: dict) -> str:
+    platform = str(sub.get("platform") or "").strip().lower()
+    chat_id = str(sub.get("chat_id") or "").strip()
+    thread_id = str(sub.get("thread_id") or "")
+    if thread_id:
+        return f"{platform}:{chat_id}:{thread_id}"
+    return f"{platform}:{chat_id}"
+
+
+def drain_outbox_for_task(task_id: str, sub: dict, *, board: Optional[str] = None) -> list[dict]:
+    """Claim pending outbox rows whose task matches this live subscription.
+
+    Delivery stays leased until the notifier acknowledges after a successful
+    kanban_notify_subs send. Missing/mismatched subs fail closed.
+    """
+    from supervision.incident_pipeline import claim_delivery, connect
+    claimed: list[dict] = []
+    route = route_for_sub(sub)
+    path = board_db_path(board)
+    try:
+        with connect(path) as conn:
+            pending = conn.execute(
+                "SELECT COUNT(*) FROM outbox WHERE state IN ('pending','leased') AND task_id=?",
+                (task_id,),
+            ).fetchone()[0]
+    except Exception:
+        return claimed
+    for _ in range(int(pending) + 1):
+        try:
+            row = claim_delivery(path, route=route, approved=True, task_id=task_id)
+        except PermissionError:
+            break
+        except Exception:
+            logger.exception("supervision: claim_delivery failed for %s", task_id)
+            break
+        if row is None:
+            break
+        claimed.append(row)
+    return claimed
+
+
+def acknowledge_claimed(row: dict, sub: dict, *, board: Optional[str] = None) -> None:
+    from supervision.incident_pipeline import acknowledge_delivery
+    acknowledge_delivery(
+        board_db_path(board),
+        outbox_id=int(row["id"]),
+        route=route_for_sub(sub),
+        approved=True,
+    )
+
+
+def format_incident_message(row: dict, *, title: str = "") -> str:
+    cause = str(row.get("cause") or "incident")
+    task_id = row.get("task_id")
+    run_id = row.get("run_id")
+    suffix = f" — {title}" if title else ""
+    if cause == "watch_disabled":
+        return f"⚠ Kanban {task_id} watch-cap exhausted; fallback supervision active{suffix}"
+    if cause == "worker_lost":
+        return f"✖ Kanban {task_id} worker lost (run {run_id}); independent detector recorded it{suffix}"
+    if cause == "observer_lost":
+        return f"⚠ Kanban {task_id} observer/supervisor lost; secondary detector remains{suffix}"
+    return f"⚠ Kanban {task_id} supervision incident {cause}{suffix}"

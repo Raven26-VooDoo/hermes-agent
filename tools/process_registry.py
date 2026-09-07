@@ -393,10 +393,17 @@ class ProcessRegistry:
         "no job control in this shell", "cannot set terminal process group",
         "tcsetattr: Inappropriate ioctl for device")
 
-    def __init__(self):
+    def __init__(self, supervision_context: Optional[dict] = None):
         self._running: Dict[str, ProcessSession] = {}
         self._finished: Dict[str, ProcessSession] = {}
         self._lock = threading.Lock()
+        # Explicit isolated wiring, or the dispatcher-injected Kanban env.
+        # Never guess a ledger path from HOME/HERMES_HOME.
+        self._supervision_context = (
+            supervision_context if supervision_context is not None
+            else self._kanban_supervision_context_from_env()
+        )
+
         # Side-channel for check_interval watchers (gateway reads after agent run)
         self.pending_watchers: List[Dict[str, Any]] = []
         # Unified queue for all background events (distinguished by "type"); the CLI
@@ -428,6 +435,28 @@ class ProcessRegistry:
         # a read-only terminal tab without killing the process.
         self.on_output = None
         self.on_close = None
+
+    @staticmethod
+    def _kanban_supervision_context_from_env() -> Optional[dict]:
+        """Arm watch-cap ingest only from dispatcher-injected Kanban env.
+
+        Requires HERMES_KANBAN_TASK, HERMES_KANBAN_RUN_ID, and HERMES_KANBAN_DB.
+        Missing any of those leaves the registry disarmed. HOME/HERMES_HOME
+        is never used to invent a ledger path.
+        """
+        task_id = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
+        run_id = (os.environ.get("HERMES_KANBAN_RUN_ID") or "").strip()
+        db_path = (os.environ.get("HERMES_KANBAN_DB") or "").strip()
+        if not task_id or not run_id or not db_path:
+            return None
+        return {
+            "ledger_db": db_path,
+            "source": f"process-registry:{task_id}:{run_id}:{os.getpid()}",
+            "event_sequence": 1,
+            "task_id": task_id,
+            "run_id": run_id,
+            "cause": "watch_disabled",
+        }
 
     @staticmethod
     def _clean_shell_noise(text: str) -> str:
@@ -521,6 +550,23 @@ class ProcessRegistry:
 
     def _emit_watch_disabled(self, session: ProcessSession, suppressed: int, why: str) -> None:
         """Queue the one-shot watch_disabled summary (strike-limit or lifetime-cap path)."""
+        if self._supervision_context is not None:
+            from supervision.incident_pipeline import ingest
+            context = self._supervision_context
+            required = ("ledger_db", "source", "event_sequence", "task_id", "run_id")
+            missing = [key for key in required if not context.get(key)]
+            if missing:
+                raise ValueError(
+                    "explicit isolated supervision context incomplete: " + ", ".join(missing)
+                )
+            clock = context.get("clock_ns", time.time_ns)
+            ingest(context["ledger_db"], {
+                "source": context["source"], "cursor": int(context["event_sequence"]),
+                "task_id": context["task_id"], "run_id": context["run_id"],
+                "event_id": context.get("event_id", f"{session.id}:watch-disabled"),
+                "cause": context.get("cause", "watch_disabled"),
+                "now_ns": int(clock()),
+            })
         self.completion_queue.put({
             **self._watch_event_base(session),
             "type": "watch_disabled",
