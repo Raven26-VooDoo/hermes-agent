@@ -2283,6 +2283,20 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     # kanban_comment reads HERMES_PROFILE for its default author; `-p` alone
     # doesn't set the env var.
     env["HERMES_PROFILE"] = profile_arg
+    # A task that explicitly pins both model AND provider (see _worker_argv's
+    # -m/--provider handling above) is asserting a specific model-authority
+    # requirement for the mission -- e.g. a governed MEGAMIND/VALIDATOR
+    # dispatch under a mission brief naming an approved model/provider only.
+    # Hermes's automatic multi-provider fallback chain is otherwise applied
+    # unconditionally regardless of that pin, so a primary-provider outage
+    # silently substitutes an unapproved model instead of failing closed.
+    # Confirmed in production: a request timeout on the pinned provider
+    # cascaded through Claude, then Grok, then a local Ollama model, none of
+    # which were authorised for that mission. A task without an explicit
+    # pin has no such stated requirement, so it keeps normal fallback
+    # resilience.
+    if task.model_override and task.provider_override:
+        env["HERMES_NO_FALLBACK"] = "1"
     # `--cli` is the highest-precedence TUI override; dropping HERMES_TUI covers
     # older hermes builds on PATH that predate the flag's precedence.
     env.pop("HERMES_TUI", None)

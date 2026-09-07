@@ -2804,7 +2804,17 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin, CLITuiMix
             except (TypeError, ValueError):
                 pass
 
-        self._fallback_model = get_fallback_chain(CLI_CONFIG)
+        # HERMES_NO_FALLBACK: hard-disable the automatic multi-provider fallback chain for
+        # this invocation. For an explicitly pinned governed CLI run (e.g. a kanban-dispatched
+        # MEGAMIND/VALIDATOR mission with -m/--provider set), the mission's model-authority
+        # requirement must be an enforced technical constraint, not a prompt instruction the
+        # agent can silently violate under connection stress. Confirmed in production: a
+        # request-timeout on the pinned provider silently cascaded through Claude, then Grok,
+        # then a local Ollama model — none of which were authorised for that mission.
+        if os.environ.get("HERMES_NO_FALLBACK", "").strip().lower() in {"1", "true", "yes", "on"}:
+            self._fallback_model = []
+        else:
+            self._fallback_model = get_fallback_chain(CLI_CONFIG)
 
     def _init_runtime_state(self, resume):
         """Session store + all per-run mutable state (queues, overlays, pet/voice/status-bar fields)."""
