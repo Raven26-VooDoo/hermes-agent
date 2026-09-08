@@ -183,9 +183,17 @@ def drain_outbox_for_task(task_id: str, sub: dict, *, board: Optional[str] = Non
     path = board_db_path(board)
     try:
         with connect(path) as conn:
+            # Must be THIS route's own backlog, not the legacy sticky
+            # outbox.state -- that column flips to 'acknowledged' as soon as
+            # ANY ONE subscriber acks a row, so sizing the claim loop from it
+            # throttled every OTHER, still-behind subscriber to one incident
+            # per notifier tick instead of draining its real backlog (found
+            # by a second independent review, reproduced: a lagging
+            # subscriber with 5 pending incidents got only 1 per call).
             pending = conn.execute(
-                "SELECT COUNT(*) FROM outbox WHERE state IN ('pending','leased') AND task_id=?",
-                (task_id,),
+                "SELECT COUNT(*) FROM outbox o WHERE o.task_id=? AND NOT EXISTS ("
+                "SELECT 1 FROM outbox_deliveries d WHERE d.outbox_id=o.id AND d.route=?)",
+                (task_id, route),
             ).fetchone()[0]
     except Exception:
         return claimed

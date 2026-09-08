@@ -144,6 +144,108 @@ def test_emit_watch_disabled_records_more_than_one_incident_per_registry(tmp_pat
     )
 
 
+def test_gc_never_purges_a_sub_with_an_undelivered_incident_even_if_another_sub_acked(tmp_path, monkeypatch):
+    """The first fix for this exemption checked outbox.state, which is sticky
+    and flips to 'acknowledged' as soon as ANY ONE live subscriber
+    acknowledges a row -- reintroducing the exact orphan bug it existed to
+    prevent, for any task with more than one subscriber. Found by a second
+    independent review; this is the reproduction."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_notify as kbn
+    from supervision.incident_pipeline import claim_delivery
+
+    db_path = tmp_path / "gc-orphan.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    kb.init_db()
+
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="two subscribers", assignee="worker")
+        kbn.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat-a")
+        kbn.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat-b")
+
+        result = ingest(db_path, {
+            "source": "test", "cursor": 1, "task_id": tid, "run_id": "1",
+            "event_id": f"worker-{tid}-1", "cause": "worker_lost",
+        })
+        assert result["status"] == "enqueued"
+
+        route_a = route_for_sub({"task_id": tid, "platform": "telegram", "chat_id": "chat-a", "thread_id": ""})
+        claimed = claim_delivery(db_path, route=route_a, approved=True, task_id=tid)
+        assert claimed is not None
+        acknowledge_delivery(db_path, outbox_id=claimed["id"], route=route_a, approved=True)
+        # chat-b never claims or acknowledges anything -- it's still owed this incident.
+
+        old_ts = int(time.time()) - 31 * 86400
+        conn.execute("UPDATE tasks SET status='done', completed_at=? WHERE id=?", (old_ts, tid))
+        conn.commit()
+
+        purged = kbn.purge_stale_done_notify_subs(conn, max_age_days=30)
+        remaining = [
+            dict(r) for r in conn.execute(
+                "SELECT * FROM kanban_notify_subs WHERE task_id=?", (tid,)
+            )
+        ]
+    finally:
+        conn.close()
+
+    assert purged == 0, (
+        "neither subscription may be purged while chat-b's incident is still undelivered: "
+        f"purged={purged}, remaining={remaining}"
+    )
+    assert len(remaining) == 2
+
+
+def test_drain_delivers_full_backlog_to_a_lagging_second_subscriber_in_one_pass(tmp_path, monkeypatch):
+    """The first fix sized the per-route claim loop from the same sticky
+    outbox.state column: once subscriber A drained and acknowledged
+    everything (flipping state to 'acknowledged' for every row), a lagging
+    subscriber B's own drain call saw zero 'pending' rows and only claimed
+    one incident per notifier tick instead of its real 5-incident backlog."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_notify as kbn
+    from supervision.runtime import drain_outbox_for_task
+
+    db_path = tmp_path / "drain-lag.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    kb.init_db()
+
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="lagging subscriber", assignee="worker")
+        kbn.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat-a")
+        kbn.add_notify_sub(conn, task_id=tid, platform="slack", chat_id="chat-b")
+    finally:
+        conn.close()
+
+    for i in range(5):
+        result = ingest(db_path, {
+            "source": "test", "cursor": i + 1, "task_id": tid, "run_id": "1",
+            "event_id": f"incident-{i}", "cause": "watch_disabled",
+        })
+        assert result["status"] == "enqueued"
+
+    sub_a = {"task_id": tid, "platform": "telegram", "chat_id": "chat-a", "thread_id": ""}
+    sub_b = {"task_id": tid, "platform": "slack", "chat_id": "chat-b", "thread_id": ""}
+
+    from supervision.runtime import acknowledge_claimed
+    # drain_outbox_for_task resolves the board path via board_db_path(board),
+    # which defaults to DEFAULT_BOARD ("c2") when board is None -- matching
+    # what HERMES_KANBAN_DB / kb.init_db() set up above.
+    rows_a = drain_outbox_for_task(tid, sub_a)
+    for row in rows_a:
+        acknowledge_claimed(row, sub_a)
+    assert len(rows_a) == 5, "subscriber A should drain its full backlog in one pass"
+
+    rows_b = drain_outbox_for_task(tid, sub_b)
+    assert len(rows_b) == 5, (
+        "subscriber B, having claimed nothing yet, must still see its full "
+        f"5-incident backlog in one pass, not be throttled to 1: got {len(rows_b)}"
+    )
+
+
 def test_worker_run_outcome_suppresses_alert_on_clean_completion(tmp_path):
     """The original defect: the detector fired worker_lost whenever the
     worker PID disappeared for ANY reason, including a perfectly normal,

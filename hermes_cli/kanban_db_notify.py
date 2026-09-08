@@ -286,13 +286,41 @@ def purge_stale_done_notify_subs(conn: sqlite3.Connection, *, max_age_days: int 
     # ever match that incident again and it's permanently orphaned (found by
     # independent review 2026-09-07). The supervision layer's own outbox
     # table may not exist yet on a board that has never used it.
+    #
+    # This must NOT check outbox.state: that legacy column is sticky and
+    # flips to 'acknowledged' as soon as ANY ONE live subscriber acknowledges
+    # a row, even while a DIFFERENT live subscriber for the same task has
+    # never claimed it via outbox_deliveries -- checking it here reintroduced
+    # the exact orphan bug this exemption exists to prevent (found by a
+    # second independent review, reproduced: with two live subscribers where
+    # only one had acknowledged, both subscriptions were still deleted).
+    # Compare each outbox row's real per-route delivery count against the
+    # task's current live-subscriber count instead: if fewer routes have
+    # delivered than there are live subscribers, someone still hasn't
+    # received it. This is deliberately a conservative undercount check
+    # (it can over-retain briefly if subscribers changed between claims) --
+    # over-retaining a sub a little longer is harmless; deleting one with a
+    # pending incident is not.
     has_outbox_table = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='outbox'"
     ).fetchone() is not None
-    pending_outbox_clause = (
-        " AND t.id NOT IN (SELECT task_id FROM outbox WHERE state != 'acknowledged')"
-        if has_outbox_table else ""
-    )
+    has_deliveries_table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='outbox_deliveries'"
+    ).fetchone() is not None
+    if has_outbox_table and has_deliveries_table:
+        pending_outbox_clause = (
+            " AND t.id NOT IN ("
+            "  SELECT o.task_id FROM outbox o"
+            "  WHERE (SELECT COUNT(*) FROM outbox_deliveries d WHERE d.outbox_id = o.id)"
+            "        < (SELECT COUNT(*) FROM kanban_notify_subs s WHERE s.task_id = o.task_id)"
+            " )"
+        )
+    elif has_outbox_table:
+        # outbox exists but outbox_deliveries doesn't (older schema) -- fall
+        # back to the coarser, still-safe-direction global check.
+        pending_outbox_clause = " AND t.id NOT IN (SELECT task_id FROM outbox WHERE state != 'acknowledged')"
+    else:
+        pending_outbox_clause = ""
     with _kb.write_txn(conn):
         cur = conn.execute(
             "DELETE FROM kanban_notify_subs WHERE task_id IN ("
