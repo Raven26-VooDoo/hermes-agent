@@ -7,20 +7,37 @@ from supervision.incident_pipeline import ingest
 # A worker exits its own process cleanly and intentionally for several
 # reasons besides finishing outright: blocking on human input
 # (kanban_block -> outcome='blocked'), handing off for review
-# (kanban_request_review -> outcome='review_requested'), or self-scheduling
-# a resume (outcome='scheduled') -- confirmed against the actual outcome=
-# call sites in hermes_cli/kanban_db.py. The first version of this fix only
-# suppressed 'completed', so every one of these routine, everyday exits
-# still fired a false worker_lost alert (found by a second independent
-# review). Deliberately an explicit allowlist, not "everything except the
-# known failure outcomes": an unrecognized future outcome value should keep
+# (kanban_request_review -> outcome='review_requested'), a reviewer sending
+# work back to the implementer (kanban_request_changes ->
+# outcome='changes_requested'), or self-scheduling a resume
+# (outcome='scheduled'). Confirmed against every outcome= call site in
+# hermes_cli/kanban_db.py AND kanban_db_dispatch.py, and cross-checked
+# against the codebase's own two independent outcome-classification tables
+# (kanban_db.py's _RUN_OUTCOME_TERMINAL_STATUS, goals.py's
+# _KANBAN_TERMINAL_STATUSES), which already treat all five of these as
+# legitimate clean terminal handoffs.
+#
+# This allowlist has been incomplete twice already: the first version only
+# suppressed 'completed' (missed blocked/review_requested/scheduled, found
+# by a second independent review); the second version then still missed
+# changes_requested (found by a fourth independent review, after a third
+# pass had already re-verified the first four and declared it complete).
+# Deliberately an explicit allowlist, not "everything except the known
+# failure outcomes": an unrecognized future outcome value should keep
 # firing the alert (report-by-default is the safe failure direction for a
 # supervision system) rather than silently joining an inverted exclude list.
-# 'reclaimed' is NOT included here -- that outcome means the DISPATCHER
-# itself detected the worker as dead and reclaimed the task, which is
-# exactly the anomaly this detector exists to also catch (harmlessly
-# deduplicated against the dispatcher's own report if both fire).
-CLEAN_WORKER_EXIT_OUTCOMES = frozenset({"completed", "blocked", "review_requested", "scheduled"})
+#
+# Confirmed intentionally excluded, not merely overlooked: 'reclaimed' (the
+# DISPATCHER detected the worker as dead and reclaimed the task -- exactly
+# the anomaly this detector exists to also catch, harmlessly deduplicated
+# against the dispatcher's own report if both fire), 'stale' (the
+# dispatcher kills a worker after no heartbeat -- a real anomaly, not a
+# clean exit), 'gave_up' (the dispatcher's own circuit breaker giving up
+# after repeated failures, not the worker exiting on its own), and
+# 'crashed'/'timed_out'/'spawn_failed' (genuine failures).
+CLEAN_WORKER_EXIT_OUTCOMES = frozenset({
+    "completed", "blocked", "review_requested", "changes_requested", "scheduled",
+})
 
 
 def worker_run_outcome(ledger_db: Path, task_id: str, run_id: str, *, timeout: float, interval: float) -> str | None:

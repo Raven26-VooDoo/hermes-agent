@@ -280,17 +280,28 @@ def test_worker_run_outcome_suppresses_alert_on_clean_completion(tmp_path):
 def test_clean_worker_exit_outcomes_beyond_completed_are_also_suppressed():
     """The first version of this fix only suppressed outcome=='completed'.
     A worker that blocks on human input (kanban_block), hands off for
-    review (kanban_request_review), or self-schedules a resume exits its
-    own process just as cleanly and intentionally -- these are everyday,
-    routine exits, not crashes. Found by a third independent review pass."""
+    review (kanban_request_review), a reviewer sending work back to the
+    implementer (kanban_request_changes), or self-schedules a resume exits
+    its own process just as cleanly and intentionally -- these are
+    everyday, routine exits, not crashes. blocked/review_requested/
+    scheduled were found missing by a third independent review pass;
+    changes_requested was found missing from THAT fix by a fourth pass,
+    cross-checked against the codebase's own two outcome-classification
+    tables (kanban_db.py's _RUN_OUTCOME_TERMINAL_STATUS, goals.py's
+    _KANBAN_TERMINAL_STATUSES), both of which already treat it as a
+    legitimate clean terminal handoff."""
     from supervision.independent_detector import CLEAN_WORKER_EXIT_OUTCOMES
 
-    for clean_outcome in ("completed", "blocked", "review_requested", "scheduled"):
+    for clean_outcome in (
+        "completed", "blocked", "review_requested", "changes_requested", "scheduled",
+    ):
         assert clean_outcome in CLEAN_WORKER_EXIT_OUTCOMES, clean_outcome
 
-    # Genuine failures, and the dispatcher's own already-recorded reclaim,
+    # Genuine failures, and the dispatcher's own already-recorded anomalies,
     # must NOT be in the suppression set.
-    for real_incident_outcome in ("crashed", "timed_out", "spawn_failed", "gave_up", "reclaimed"):
+    for real_incident_outcome in (
+        "crashed", "timed_out", "spawn_failed", "gave_up", "reclaimed", "stale",
+    ):
         assert real_incident_outcome not in CLEAN_WORKER_EXIT_OUTCOMES, real_incident_outcome
 
 
