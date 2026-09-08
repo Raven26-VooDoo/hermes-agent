@@ -479,3 +479,53 @@ def test_crash_detection_uses_the_real_run_id_not_the_worker_pid(tmp_path, monke
         )
     finally:
         conn.close()
+
+
+def test_pre_existing_single_pk_receipts_table_migrates_and_preserves_data(tmp_path):
+    """CREATE TABLE IF NOT EXISTS never alters an existing table. A database
+    whose receipts table was created before the multi-subscriber redesign
+    (single-column PK on outbox_id alone) stayed stuck on that old shape
+    forever, and the very first real acknowledge_delivery() call against it
+    failed outright with "ON CONFLICT clause does not match any PRIMARY KEY
+    or UNIQUE constraint" -- confirmed LIVE in production during the actual
+    end-to-end test of this feature, not just found by review. The claimed
+    incident was stuck 'leased' and could never actually be acknowledged."""
+    import sqlite3
+    from supervision.incident_pipeline import connect
+
+    db = tmp_path / "pre-existing-old-schema.db"
+    # Simulate exactly what the real production database looked like: an
+    # outbox table plus a receipts table in the OLD (pre-redesign) shape,
+    # with one real row already in it.
+    setup = sqlite3.connect(db)
+    setup.execute("CREATE TABLE outbox(id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT)")
+    setup.execute("INSERT INTO outbox(id, task_id) VALUES (1, 't1')")
+    setup.execute(
+        "CREATE TABLE receipts(outbox_id INTEGER PRIMARY KEY, acknowledged_ns INTEGER NOT NULL, "
+        "route TEXT NOT NULL, FOREIGN KEY(outbox_id) REFERENCES outbox(id))"
+    )
+    setup.execute("INSERT INTO receipts(outbox_id, acknowledged_ns, route) VALUES (1, 123456, 'telegram:chat-1')")
+    setup.commit()
+    setup.close()
+
+    conn = connect(db)  # this is the real, current connect() -- must self-heal on open
+    pk_columns = {
+        row[1]: row[5]
+        for row in conn.execute("PRAGMA table_info(receipts)")
+        if row[5]  # pk > 0
+    }
+    assert pk_columns == {"outbox_id": 1, "route": 2}, (
+        f"receipts table must migrate to composite PK(outbox_id,route): {pk_columns!r}"
+    )
+
+    preserved = [dict(r) for r in conn.execute("SELECT * FROM receipts")]
+    assert preserved == [{"outbox_id": 1, "route": "telegram:chat-1", "acknowledged_ns": 123456}]
+
+    # The exact failing pattern from production: a DIFFERENT route
+    # acknowledging the SAME outbox row must now succeed instead of raising.
+    conn.execute(
+        "INSERT INTO receipts(outbox_id,route,acknowledged_ns) VALUES(1,'slack:C0BNXCL1J7R',999) "
+        "ON CONFLICT(outbox_id,route) DO UPDATE SET acknowledged_ns=excluded.acknowledged_ns"
+    )
+    conn.commit()
+    assert conn.execute("SELECT count(*) FROM receipts").fetchone()[0] == 2

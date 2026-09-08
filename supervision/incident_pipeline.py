@@ -39,11 +39,73 @@ def default_board_path() -> Path:
     return Path(kanban_db_path(board=DEFAULT_BOARD))
 
 
+def _migrate_receipts_schema(conn: sqlite3.Connection) -> None:
+    """Upgrade a ``receipts`` table created before the multi-subscriber
+    redesign (single-column PK on ``outbox_id`` alone) to the current
+    ``(outbox_id, route)`` composite key.
+
+    ``CREATE TABLE IF NOT EXISTS`` never alters an existing table, so any
+    database whose ``receipts`` table was created before this schema
+    changed stays stuck on the old shape forever. Confirmed live in
+    production, not just theoretically: a real kanban.db already had this
+    exact stale single-PK table from before the redesign, and the first
+    genuine crash notification's ``acknowledge_delivery()`` call failed
+    outright with "ON CONFLICT clause does not match any PRIMARY KEY or
+    UNIQUE constraint" -- the notification was claimed but could never be
+    acknowledged, so it kept re-leasing and re-failing indefinitely. No
+    test suite catches this: every test starts from a fresh database that
+    always gets the current schema from scratch.
+    """
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='receipts'"
+    ).fetchone()
+    if row is None or not row[0]:
+        return  # doesn't exist yet -- the schema script below creates it correctly
+    # Use SQLite's own schema introspection (PRAGMA table_info's pk column:
+    # 0 = not part of the primary key, else its 1-based position within a
+    # composite key) rather than string-matching the raw CREATE TABLE SQL --
+    # a naive text search for "PRIMARY KEY(outbox_id,route)" against
+    # whitespace-stripped SQL still silently fails to match SQLite's own
+    # "PRIMARY KEY (outbox_id, route)" formatting (an internal space this
+    # exact check itself got wrong the first time it was written), which
+    # would make this "already current" fast path never actually take,
+    # silently re-running the full migration on every single connection
+    # forever instead of just once.
+    pk_columns = {
+        table_row[1]: table_row[5]
+        for table_row in conn.execute("PRAGMA table_info(receipts)")
+        if table_row[5]  # pk > 0
+    }
+    if pk_columns == {"outbox_id": 1, "route": 2}:
+        return  # already current
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute(
+            "CREATE TABLE receipts_migrated("
+            "outbox_id INTEGER NOT NULL, route TEXT NOT NULL, acknowledged_ns INTEGER NOT NULL,"
+            " PRIMARY KEY(outbox_id,route), FOREIGN KEY(outbox_id) REFERENCES outbox(id))"
+        )
+        # The old schema had no route-independent identity at all (one row
+        # per outbox_id, period) -- whatever route it recorded is preserved
+        # as-is; it just stops being treated as "every subscriber's" receipt.
+        conn.execute(
+            "INSERT INTO receipts_migrated(outbox_id,route,acknowledged_ns) "
+            "SELECT outbox_id,route,acknowledged_ns FROM receipts"
+        )
+        conn.execute("DROP TABLE receipts")
+        conn.execute("ALTER TABLE receipts_migrated RENAME TO receipts")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
 def connect(path: str | Path):
     conn = sqlite3.connect(str(path), timeout=120.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=120000")
     conn.executescript(LEDGER_SCHEMA)
+    _migrate_receipts_schema(conn)
     return conn
 
 
