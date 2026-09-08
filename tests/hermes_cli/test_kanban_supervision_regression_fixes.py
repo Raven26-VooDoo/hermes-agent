@@ -275,3 +275,77 @@ def test_worker_run_outcome_suppresses_alert_on_clean_completion(tmp_path):
     # return None (caller then still fires worker_lost).
     outcome3 = worker_run_outcome(db, "t1", "999", timeout=0.3, interval=0.05)
     assert outcome3 is None
+
+
+def test_clean_worker_exit_outcomes_beyond_completed_are_also_suppressed():
+    """The first version of this fix only suppressed outcome=='completed'.
+    A worker that blocks on human input (kanban_block), hands off for
+    review (kanban_request_review), or self-schedules a resume exits its
+    own process just as cleanly and intentionally -- these are everyday,
+    routine exits, not crashes. Found by a third independent review pass."""
+    from supervision.independent_detector import CLEAN_WORKER_EXIT_OUTCOMES
+
+    for clean_outcome in ("completed", "blocked", "review_requested", "scheduled"):
+        assert clean_outcome in CLEAN_WORKER_EXIT_OUTCOMES, clean_outcome
+
+    # Genuine failures, and the dispatcher's own already-recorded reclaim,
+    # must NOT be in the suppression set.
+    for real_incident_outcome in ("crashed", "timed_out", "spawn_failed", "gave_up", "reclaimed"):
+        assert real_incident_outcome not in CLEAN_WORKER_EXIT_OUTCOMES, real_incident_outcome
+
+
+def test_gc_exemption_counts_only_acknowledged_deliveries_not_merely_leased(tmp_path, monkeypatch):
+    """Residual gap in the first version of the GC-orphan fix: it counted a
+    delivery in ANY state (including 'leased' -- claimed but never actually
+    sent, e.g. because the notifier crashed mid-delivery) as if it were
+    'acknowledged'. If every live subscriber independently claimed the same
+    incident but none of them ever truly delivered it, the exemption's own
+    delivery-count check could still reach the live-subscriber count and let
+    the GC purge every subscription anyway. Found by a third independent
+    review pass."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_notify as kbn
+    from supervision.incident_pipeline import claim_delivery
+
+    db_path = tmp_path / "gc-leased-only.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    kb.init_db()
+
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="crash-storm subscribers", assignee="worker")
+        kbn.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat-a")
+        kbn.add_notify_sub(conn, task_id=tid, platform="slack", chat_id="chat-b")
+
+        result = ingest(db_path, {
+            "source": "test", "cursor": 1, "task_id": tid, "run_id": "1",
+            "event_id": f"worker-{tid}-1", "cause": "worker_lost",
+        })
+        assert result["status"] == "enqueued"
+
+        # BOTH subscribers claim (lease) the incident, but NEITHER ever
+        # acknowledges it -- simulating every notifier crashing mid-send.
+        route_a = route_for_sub({"task_id": tid, "platform": "telegram", "chat_id": "chat-a", "thread_id": ""})
+        route_b = route_for_sub({"task_id": tid, "platform": "slack", "chat_id": "chat-b", "thread_id": ""})
+        claimed_a = claim_delivery(db_path, route=route_a, approved=True, task_id=tid)
+        claimed_b = claim_delivery(db_path, route=route_b, approved=True, task_id=tid)
+        assert claimed_a is not None and claimed_b is not None
+        # No acknowledge_delivery call for either -- both stay 'leased'.
+
+        old_ts = int(time.time()) - 31 * 86400
+        conn.execute("UPDATE tasks SET status='done', completed_at=? WHERE id=?", (old_ts, tid))
+        conn.commit()
+
+        purged = kbn.purge_stale_done_notify_subs(conn, max_age_days=30)
+        remaining = [
+            dict(r) for r in conn.execute("SELECT * FROM kanban_notify_subs WHERE task_id=?", (tid,))
+        ]
+    finally:
+        conn.close()
+
+    assert purged == 0, (
+        "an incident that was only leased, never truly acknowledged by anyone, "
+        f"must not let the GC purge its subscribers: purged={purged}, remaining={remaining}"
+    )
+    assert len(remaining) == 2

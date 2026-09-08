@@ -4,6 +4,25 @@ import argparse, json, os, sqlite3, subprocess, time
 from pathlib import Path
 from supervision.incident_pipeline import ingest
 
+# A worker exits its own process cleanly and intentionally for several
+# reasons besides finishing outright: blocking on human input
+# (kanban_block -> outcome='blocked'), handing off for review
+# (kanban_request_review -> outcome='review_requested'), or self-scheduling
+# a resume (outcome='scheduled') -- confirmed against the actual outcome=
+# call sites in hermes_cli/kanban_db.py. The first version of this fix only
+# suppressed 'completed', so every one of these routine, everyday exits
+# still fired a false worker_lost alert (found by a second independent
+# review). Deliberately an explicit allowlist, not "everything except the
+# known failure outcomes": an unrecognized future outcome value should keep
+# firing the alert (report-by-default is the safe failure direction for a
+# supervision system) rather than silently joining an inverted exclude list.
+# 'reclaimed' is NOT included here -- that outcome means the DISPATCHER
+# itself detected the worker as dead and reclaimed the task, which is
+# exactly the anomaly this detector exists to also catch (harmlessly
+# deduplicated against the dispatcher's own report if both fire).
+CLEAN_WORKER_EXIT_OUTCOMES = frozenset({"completed", "blocked", "review_requested", "scheduled"})
+
+
 def worker_run_outcome(ledger_db: Path, task_id: str, run_id: str, *, timeout: float, interval: float) -> str | None:
     """Poll task_runs for a terminal outcome after the worker PID disappears.
 
@@ -88,7 +107,7 @@ def main() -> int:
         if worker_fail_streak >= CONSECUTIVE_DEATH_POLLS:
             outcome = worker_run_outcome(args.ledger_db, args.task_id, args.run_id,
                                           timeout=2.0, interval=0.1)
-            if outcome == 'completed':
+            if outcome in CLEAN_WORKER_EXIT_OUTCOMES:
                 return 0
             ingest(args.ledger_db, {'source':source,'cursor':cursor,
                 'task_id':args.task_id,'run_id':args.run_id,

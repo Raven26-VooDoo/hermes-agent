@@ -308,10 +308,16 @@ def purge_stale_done_notify_subs(conn: sqlite3.Connection, *, max_age_days: int 
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='outbox_deliveries'"
     ).fetchone() is not None
     if has_outbox_table and has_deliveries_table:
+        # Count only ACKNOWLEDGED deliveries -- a 'leased' row means some
+        # subscriber has claimed but not yet actually delivered the
+        # incident (e.g. its notifier crashed mid-send). Counting 'leased'
+        # as if it were 'acknowledged' let every live subscriber claim the
+        # same incident and get GC'd before any of them ever truly received
+        # it (found by a third independent review pass).
         pending_outbox_clause = (
             " AND t.id NOT IN ("
             "  SELECT o.task_id FROM outbox o"
-            "  WHERE (SELECT COUNT(*) FROM outbox_deliveries d WHERE d.outbox_id = o.id)"
+            "  WHERE (SELECT COUNT(*) FROM outbox_deliveries d WHERE d.outbox_id = o.id AND d.state='acknowledged')"
             "        < (SELECT COUNT(*) FROM kanban_notify_subs s WHERE s.task_id = o.task_id)"
             " )"
         )
