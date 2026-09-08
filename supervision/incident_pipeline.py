@@ -78,6 +78,21 @@ def _migrate_receipts_schema(conn: sqlite3.Connection) -> None:
     }
     if pk_columns == {"outbox_id": 1, "route": 2}:
         return  # already current
+    # The explicit column list below only ever copies outbox_id/route/
+    # acknowledged_ns -- if the real old table ever accreted an extra
+    # column holding real data (this table already drifted undetected once
+    # before), that data would otherwise be silently dropped on DROP TABLE
+    # with no error (found by independent review). Fail loud instead: this
+    # table has never had more than these three columns in its whole git
+    # history, so an unexpected fourth is a signal something else changed
+    # it and a human needs to look, not something safe to guess past.
+    old_columns = {table_row[1] for table_row in conn.execute("PRAGMA table_info(receipts)")}
+    unexpected = old_columns - {"outbox_id", "route", "acknowledged_ns"}
+    if unexpected:
+        raise RuntimeError(
+            f"receipts table has unexpected column(s) {sorted(unexpected)!r} beyond "
+            "outbox_id/route/acknowledged_ns -- refusing to migrate and silently drop data"
+        )
     conn.execute("BEGIN IMMEDIATE")
     try:
         conn.execute(

@@ -529,3 +529,66 @@ def test_pre_existing_single_pk_receipts_table_migrates_and_preserves_data(tmp_p
     )
     conn.commit()
     assert conn.execute("SELECT count(*) FROM receipts").fetchone()[0] == 2
+
+
+def test_receipts_migration_refuses_to_silently_drop_an_unexpected_extra_column(tmp_path):
+    """Found by independent review: the migration's explicit column list
+    (outbox_id/route/acknowledged_ns) means any OTHER column on a drifted
+    old receipts table -- one holding real data -- would be silently
+    dropped forever on DROP TABLE with no error at all. This table already
+    drifted from its current shape completely undetected once before (that
+    is the whole reason this migration exists), so guessing past a second,
+    different kind of drift is not safe. Migration must refuse and raise
+    rather than quietly discard data."""
+    import sqlite3
+    from supervision.incident_pipeline import connect
+
+    db = tmp_path / "drifted-receipts.db"
+    setup = sqlite3.connect(db)
+    setup.execute("CREATE TABLE outbox(id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT)")
+    setup.execute("INSERT INTO outbox(id, task_id) VALUES (1, 't1')")
+    setup.execute(
+        "CREATE TABLE receipts(outbox_id INTEGER PRIMARY KEY, acknowledged_ns INTEGER NOT NULL, "
+        "route TEXT NOT NULL, delivery_channel TEXT, FOREIGN KEY(outbox_id) REFERENCES outbox(id))"
+    )
+    setup.execute(
+        "INSERT INTO receipts(outbox_id, acknowledged_ns, route, delivery_channel) "
+        "VALUES (1, 123456, 'telegram:chat-1', 'push')"
+    )
+    setup.commit()
+    setup.close()
+
+    try:
+        connect(db)
+        assert False, "must raise rather than silently drop the delivery_channel column's data"
+    except RuntimeError as exc:
+        assert "delivery_channel" in str(exc)
+
+    # And the original table must be untouched -- refusing must not itself
+    # destroy data via a partial/aborted migration attempt.
+    check = sqlite3.connect(db)
+    row = check.execute(
+        "SELECT outbox_id, acknowledged_ns, route, delivery_channel FROM receipts"
+    ).fetchone()
+    assert row == (1, 123456, "telegram:chat-1", "push")
+    check.close()
+
+
+def test_detector_write_error_persists_a_discoverable_trace(tmp_path):
+    """Found by independent review: independent_detector.py's subprocess has
+    stdout/stderr both sent to DEVNULL by its spawner and nothing waits on
+    its exit code -- an unhandled exception from ingest() was completely
+    invisible, on the one call path in the whole system with zero exception
+    handling, for the detector that exists specifically to catch everything
+    else already having gone wrong."""
+    import json as _json
+
+    from supervision.independent_detector import _write_detector_error
+
+    _write_detector_error(tmp_path, "t1", "42", "worker_lost", RuntimeError("boom"))
+
+    error_file = tmp_path / ".detector-error-t1-42"
+    assert error_file.exists()
+    payload = _json.loads(error_file.read_text())
+    assert payload["context"] == "worker_lost"
+    assert "boom" in payload["error"]

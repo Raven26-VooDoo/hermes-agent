@@ -1,8 +1,26 @@
 """Independent PID-identity detector. Persists incidents only; never delivers."""
 from __future__ import annotations
-import argparse, json, os, sqlite3, subprocess, time
+import argparse, json, os, sqlite3, subprocess, time, traceback
 from pathlib import Path
 from supervision.incident_pipeline import ingest
+
+
+def _write_detector_error(sandbox_root: Path, task_id: str, run_id: str, context: str, exc: Exception) -> None:
+    """Best-effort crash trace. This process's stdout/stderr are DEVNULL'd by
+    the spawner and nothing waits on its exit code, so an unhandled exception
+    here is otherwise completely invisible -- exactly the failure mode this
+    detector exists to catch when it happens to something else. Written next
+    to the ready-file (same sandbox root) so it's discoverable without any
+    new plumbing.
+    """
+    try:
+        error_file = sandbox_root / f".detector-error-{task_id}-{run_id}"
+        error_file.write_text(json.dumps({
+            "context": context, "error": repr(exc),
+            "traceback": traceback.format_exc(), "ts": time.time(),
+        }))
+    except OSError:
+        pass
 
 # A worker exits its own process cleanly and intentionally for several
 # reasons besides finishing outright: blocking on human input
@@ -124,18 +142,30 @@ def main() -> int:
         observer_fail_streak = 0 if same_process(args.observer_pid,args.observer_start) else observer_fail_streak+1
         worker_fail_streak = 0 if same_process(args.worker_pid,args.worker_start) else worker_fail_streak+1
         if observer_fail_streak >= CONSECUTIVE_DEATH_POLLS and not observer_reported:
-            ingest(args.ledger_db, {'source':source,'cursor':cursor,
-                'task_id':args.task_id,'run_id':args.run_id,
-                'event_id':args.event_id + ':observer','cause':'observer_lost'})
-            cursor += 1; observer_reported=True
+            try:
+                ingest(args.ledger_db, {'source':source,'cursor':cursor,
+                    'task_id':args.task_id,'run_id':args.run_id,
+                    'event_id':args.event_id + ':observer','cause':'observer_lost'})
+            except Exception as exc:
+                # Leave observer_reported False so a transient failure (e.g.
+                # lock contention right after a schema migration) gets
+                # retried on the next poll instead of being given up on
+                # silently.
+                _write_detector_error(root, args.task_id, args.run_id, 'observer_lost', exc)
+            else:
+                cursor += 1; observer_reported=True
         if worker_fail_streak >= CONSECUTIVE_DEATH_POLLS:
             outcome = worker_run_outcome(args.ledger_db, args.task_id, args.run_id,
                                           timeout=2.0, interval=0.1)
             if outcome in CLEAN_WORKER_EXIT_OUTCOMES:
                 return 0
-            ingest(args.ledger_db, {'source':source,'cursor':cursor,
-                'task_id':args.task_id,'run_id':args.run_id,
-                'event_id':args.event_id,'cause':'worker_lost'})
+            try:
+                ingest(args.ledger_db, {'source':source,'cursor':cursor,
+                    'task_id':args.task_id,'run_id':args.run_id,
+                    'event_id':args.event_id,'cause':'worker_lost'})
+            except Exception as exc:
+                _write_detector_error(root, args.task_id, args.run_id, 'worker_lost', exc)
+                return 1
             return 0
         time.sleep(args.interval)
 
