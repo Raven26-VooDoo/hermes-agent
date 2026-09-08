@@ -12,8 +12,10 @@ import time
 from supervision.incident_pipeline import (
     _parse_route,
     acknowledge_delivery,
+    claim_delivery,
     connect,
     encode_route_part,
+    has_pending_outbox,
     ingest,
     route_is_approved,
 )
@@ -572,6 +574,92 @@ def test_receipts_migration_refuses_to_silently_drop_an_unexpected_extra_column(
     ).fetchone()
     assert row == (1, 123456, "telegram:chat-1", "push")
     check.close()
+
+
+def test_has_pending_outbox_still_reports_pending_after_lease_expires_unacknowledged(tmp_path):
+    """Found live: t_101c5b9f's real Slack notification was claimed (a
+    'leased' outbox_deliveries row was inserted) but its acknowledge failed
+    (the receipts-table schema bug), leaving that row stuck 'leased'
+    forever. has_pending_outbox's per-route check used a bare NOT EXISTS
+    against outbox_deliveries -- ANY row, regardless of state, counted as
+    "already handled" -- so once a claim's acknowledge fails for any
+    reason, this outer gate (gateway/kanban_watchers_notifier.py's
+    _claim_for_sub) permanently stops even attempting redelivery on every
+    future tick, forever, even after whatever broke the acknowledge is
+    fixed: this gate runs upstream of claim_delivery's own expired-lease
+    reclaim, so that self-healing code path never gets a chance to run."""
+    db = tmp_path / "board.db"
+    with connect(db) as conn:
+        _add_notify_sub(conn, task_id="t1", platform="slack", chat_id="chat-1")
+    ingest(db, {"source": "s", "cursor": 1, "task_id": "t1", "run_id": "r1",
+                "event_id": "e1", "cause": "worker_lost"})
+
+    route = "slack:chat-1"
+    claim_delivery(db, route=route, approved=True, task_id="t1", lease_duration_ns=1)
+    time.sleep(0.01)  # let the 1ns lease actually expire
+
+    with connect(db) as conn:
+        assert has_pending_outbox(conn, "t1", route=route) is True, (
+            "an expired, never-acknowledged lease must still count as pending -- "
+            "otherwise a single failed acknowledge permanently starves this route"
+        )
+
+    # And the normal retry path actually recovers it once the outer gate
+    # lets it through: claim_delivery's own reclaim (unrelated to this fix,
+    # already existed) picks the row back up and it can now be acknowledged.
+    reclaimed = claim_delivery(db, route=route, approved=True, task_id="t1")
+    assert reclaimed is not None
+    acknowledge_delivery(db, outbox_id=reclaimed["id"], route=route, approved=True)
+    with connect(db) as conn:
+        assert has_pending_outbox(conn, "t1", route=route) is False
+
+
+def test_drain_reclaims_multiple_stuck_expired_leases_in_one_call(tmp_path, monkeypatch):
+    """Found by independent review alongside the has_pending_outbox fix:
+    drain_outbox_for_task sized its claim loop from a pending COUNT that
+    used the same bare-NOT-EXISTS logic (any existing delivery row, even a
+    stuck expired lease, counted as "already handled" and wasn't counted
+    as pending). With several incidents all stuck on expired leases at
+    once (e.g. several crashes before a restart), the old count-plus-one
+    loop only recovered ONE of them per call instead of the whole backlog.
+    drain_outbox_for_task must now loop on claim_delivery's own answer
+    directly and recover all of them in a single call."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_notify as kbn
+    from supervision.runtime import drain_outbox_for_task
+
+    db_path = tmp_path / "drain-stuck-leases.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    kb.init_db()
+
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="stuck leases", assignee="worker")
+        kbn.add_notify_sub(conn, task_id=tid, platform="slack", chat_id="chat-a")
+    finally:
+        conn.close()
+
+    for i in range(4):
+        result = ingest(db_path, {
+            "source": "test", "cursor": i + 1, "task_id": tid, "run_id": "1",
+            "event_id": f"incident-{i}", "cause": "watch_disabled",
+        })
+        assert result["status"] == "enqueued"
+
+    route = "slack:chat-a"
+    # Simulate several past ticks that each claimed one incident but crashed
+    # (or hit the acknowledge bug) before acknowledging it -- every one of
+    # these is stuck on an already-expired lease, exactly like the real
+    # production t_101c5b9f incident.
+    for _ in range(4):
+        claimed = claim_delivery(db_path, route=route, approved=True, task_id=tid, lease_duration_ns=1)
+        assert claimed is not None
+    time.sleep(0.01)
+
+    sub = {"task_id": tid, "platform": "slack", "chat_id": "chat-a", "thread_id": ""}
+    rows = drain_outbox_for_task(tid, sub)
+    assert len(rows) == 4, "all 4 stuck-expired-lease incidents must be reclaimed in one call"
 
 
 def test_detector_write_error_persists_a_discoverable_trace(tmp_path):

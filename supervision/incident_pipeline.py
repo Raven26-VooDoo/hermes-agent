@@ -149,10 +149,25 @@ def has_pending_outbox(conn, task_id: str, *, route: str | None = None) -> bool:
     if route:
         if "outbox_deliveries" not in names:
             return False
+        # A delivery row merely EXISTING doesn't mean this route ever
+        # actually got the notification -- a claim whose acknowledge never
+        # completed (crash, exception, or the exact live schema-mismatch
+        # bug this was found alongside) leaves a permanently 'leased' row
+        # behind. The bare NOT EXISTS this used to be treated that stuck
+        # row as "already handled" forever, so this outer visibility gate
+        # silently stopped considering the subscription for redelivery on
+        # every future tick -- even after whatever originally broke the
+        # acknowledge was fixed, since this gate runs upstream of the code
+        # path that would have self-healed it (claim_delivery's own
+        # expired-lease reclaim). Only an acknowledged row, or a lease
+        # that hasn't expired yet (genuinely still in flight), now counts
+        # as "handled".
+        now = _ledger_now_readonly(conn)
         row = conn.execute(
             "SELECT 1 FROM outbox o WHERE o.task_id=? AND NOT EXISTS ("
-            "SELECT 1 FROM outbox_deliveries d WHERE d.outbox_id=o.id AND d.route=?) LIMIT 1",
-            (task_id, route),
+            "SELECT 1 FROM outbox_deliveries d WHERE d.outbox_id=o.id AND d.route=? "
+            "AND (d.state='acknowledged' OR d.lease_until_ns>?)) LIMIT 1",
+            (task_id, route, now),
         ).fetchone()
         return row is not None
     row = conn.execute(
@@ -167,10 +182,17 @@ def connect_board(board: str = DEFAULT_BOARD):
     return connect(kanban_db_path(board=board))
 
 
-def _ledger_now(conn) -> int:
+def _ledger_now_readonly(conn) -> int:
+    """Same clock value ``_ledger_now`` would return, without advancing it --
+    for callers (like ``has_pending_outbox``) that only need to compare
+    against a lease deadline and must stay side-effect-free."""
     row = conn.execute("SELECT mode,test_now_ns,last_now_ns FROM ledger_clock WHERE singleton=1").fetchone()
     observed = int(row["test_now_ns"] if row["mode"] == "test" else time.time_ns())
-    now = max(observed, int(row["last_now_ns"]))
+    return max(observed, int(row["last_now_ns"]))
+
+
+def _ledger_now(conn) -> int:
+    now = _ledger_now_readonly(conn)
     conn.execute("UPDATE ledger_clock SET last_now_ns=? WHERE singleton=1", (now,))
     return now
 

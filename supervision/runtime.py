@@ -177,27 +177,25 @@ def drain_outbox_for_task(task_id: str, sub: dict, *, board: Optional[str] = Non
     Delivery stays leased until the notifier acknowledges after a successful
     kanban_notify_subs send. Missing/mismatched subs fail closed.
     """
-    from supervision.incident_pipeline import claim_delivery, connect
+    from supervision.incident_pipeline import claim_delivery
     claimed: list[dict] = []
     route = route_for_sub(sub)
     path = board_db_path(board)
-    try:
-        with connect(path) as conn:
-            # Must be THIS route's own backlog, not the legacy sticky
-            # outbox.state -- that column flips to 'acknowledged' as soon as
-            # ANY ONE subscriber acks a row, so sizing the claim loop from it
-            # throttled every OTHER, still-behind subscriber to one incident
-            # per notifier tick instead of draining its real backlog (found
-            # by a second independent review, reproduced: a lagging
-            # subscriber with 5 pending incidents got only 1 per call).
-            pending = conn.execute(
-                "SELECT COUNT(*) FROM outbox o WHERE o.task_id=? AND NOT EXISTS ("
-                "SELECT 1 FROM outbox_deliveries d WHERE d.outbox_id=o.id AND d.route=?)",
-                (task_id, route),
-            ).fetchone()[0]
-    except Exception:
-        return claimed
-    for _ in range(int(pending) + 1):
+    # Loop until claim_delivery itself says nothing is left, instead of
+    # pre-computing a "how many are pending" count to size the loop.
+    # Count-based sizing needed its own definition of "still pending" that
+    # kept drifting out of sync with claim_delivery's real reclaim logic --
+    # first via the legacy outbox.state column (any one subscriber's ack
+    # flipped it for everyone, found by an earlier independent review),
+    # then via a bare-NOT-EXISTS count that treated a stuck, expired-lease
+    # delivery row as "already handled" and undercounted the backlog
+    # (found alongside the sibling has_pending_outbox fix for the exact
+    # same defect). claim_delivery is the one source of truth for "is
+    # there another row THIS route can claim right now" -- ask it
+    # directly, repeatedly, until it says no. The ceiling is defense in
+    # depth against any future bug making it return non-None forever, not
+    # an expected backlog size.
+    for _ in range(1000):
         try:
             row = claim_delivery(path, route=route, approved=True, task_id=task_id)
         except PermissionError:
