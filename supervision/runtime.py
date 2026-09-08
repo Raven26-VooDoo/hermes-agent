@@ -10,6 +10,7 @@ import logging
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -18,6 +19,13 @@ logger = logging.getLogger(__name__)
 
 _DETECTOR_CHILDREN: dict[str, subprocess.Popen] = {}
 _DETECTOR_CURSOR = 1
+# Guards _DETECTOR_CURSOR's read-then-write increment. No live call path
+# hits this concurrently today (detect_crashed_workers' sweep is sequential),
+# but the identical unguarded pattern in tools/process_registry.py was a
+# confirmed, reproduced bug (independent review 2026-09-07) -- cheap
+# insurance against the same class of bug here if a caller ever becomes
+# concurrent.
+_DETECTOR_CURSOR_LOCK = threading.Lock()
 
 
 def board_db_path(board: Optional[str] = None) -> Path:
@@ -135,10 +143,13 @@ def note_worker_lost(
     if db_path is None and conn is not None:
         from supervision.incident_pipeline import db_path_from_conn
         db_path = db_path_from_conn(conn)
+    with _DETECTOR_CURSOR_LOCK:
+        cursor = _DETECTOR_CURSOR
+        _DETECTOR_CURSOR += 1
     try:
         ingest_event(
             source=f"dispatcher:{task_id}:{run_id}:{os.getpid()}",
-            cursor=_DETECTOR_CURSOR,
+            cursor=cursor,
             task_id=task_id,
             run_id=str(run_id),
             event_id=event_id,
@@ -146,17 +157,17 @@ def note_worker_lost(
             board=board,
             db_path=db_path,
         )
-        _DETECTOR_CURSOR += 1
     except Exception:
         logger.exception("supervision: failed to ingest worker_lost for %s", task_id)
 
 
 def route_for_sub(sub: dict) -> str:
-    platform = str(sub.get("platform") or "").strip().lower()
-    chat_id = str(sub.get("chat_id") or "").strip()
-    thread_id = str(sub.get("thread_id") or "")
-    if thread_id:
-        return f"{platform}:{chat_id}:{thread_id}"
+    from supervision.incident_pipeline import encode_route_part
+    platform = encode_route_part(str(sub.get("platform") or "").strip().lower())
+    chat_id = encode_route_part(str(sub.get("chat_id") or "").strip())
+    thread_id_raw = str(sub.get("thread_id") or "")
+    if thread_id_raw:
+        return f"{platform}:{chat_id}:{encode_route_part(thread_id_raw)}"
     return f"{platform}:{chat_id}"
 
 
@@ -190,6 +201,17 @@ def drain_outbox_for_task(task_id: str, sub: dict, *, board: Optional[str] = Non
             break
         claimed.append(row)
     return claimed
+
+
+def route_still_approved(task_id: str, sub: dict, *, board: Optional[str] = None) -> bool:
+    """Right-now liveness re-check -- call this immediately before the actual
+    send, not only at claim/ack time (see incident_pipeline.route_is_approved)."""
+    from supervision.incident_pipeline import route_is_approved
+    try:
+        return route_is_approved(board_db_path(board), task_id=task_id, route=route_for_sub(sub))
+    except Exception:
+        logger.exception("supervision: route liveness re-check failed for %s", task_id)
+        return False
 
 
 def acknowledge_claimed(row: dict, sub: dict, *, board: Optional[str] = None) -> None:

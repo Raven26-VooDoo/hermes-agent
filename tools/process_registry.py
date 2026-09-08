@@ -403,6 +403,14 @@ class ProcessRegistry:
             supervision_context if supervision_context is not None
             else self._kanban_supervision_context_from_env()
         )
+        # A registry instance is a per-process singleton that can emit a
+        # watch_disabled incident for MORE THAN ONE session over its life.
+        # ingest()'s cursor-replay dedup is keyed on (source, cursor); a fixed
+        # event_sequence meant every incident after the first one silently
+        # collided with the first and was dropped (found by independent
+        # review 2026-09-07). Seed from any explicit starting value, then
+        # advance monotonically under the same lock used elsewhere.
+        self._supervision_cursor = int((self._supervision_context or {}).get("event_sequence", 1))
 
         # Side-channel for check_interval watchers (gateway reads after agent run)
         self.pending_watchers: List[Dict[str, Any]] = []
@@ -551,7 +559,6 @@ class ProcessRegistry:
     def _emit_watch_disabled(self, session: ProcessSession, suppressed: int, why: str) -> None:
         """Queue the one-shot watch_disabled summary (strike-limit or lifetime-cap path)."""
         if self._supervision_context is not None:
-            from supervision.incident_pipeline import ingest
             context = self._supervision_context
             required = ("ledger_db", "source", "event_sequence", "task_id", "run_id")
             missing = [key for key in required if not context.get(key)]
@@ -559,14 +566,30 @@ class ProcessRegistry:
                 raise ValueError(
                     "explicit isolated supervision context incomplete: " + ", ".join(missing)
                 )
-            clock = context.get("clock_ns", time.time_ns)
-            ingest(context["ledger_db"], {
-                "source": context["source"], "cursor": int(context["event_sequence"]),
-                "task_id": context["task_id"], "run_id": context["run_id"],
-                "event_id": context.get("event_id", f"{session.id}:watch-disabled"),
-                "cause": context.get("cause", "watch_disabled"),
-                "now_ns": int(clock()),
-            })
+            with self._lock:
+                cursor = self._supervision_cursor
+                self._supervision_cursor += 1
+            try:
+                from supervision.incident_pipeline import ingest
+                clock = context.get("clock_ns", time.time_ns)
+                ingest(context["ledger_db"], {
+                    "source": context["source"], "cursor": cursor,
+                    "task_id": context["task_id"], "run_id": context["run_id"],
+                    "event_id": context.get("event_id", f"{session.id}:watch-disabled:{cursor}"),
+                    "cause": context.get("cause", "watch_disabled"),
+                    "now_ns": int(clock()),
+                })
+            except Exception:
+                # A supervision-ledger failure must never look like the
+                # monitored session itself failed -- callers of this method
+                # (strike-limit / lifetime-cap watch handling) must keep
+                # running normally either way. Log loudly rather than let it
+                # propagate into a caller that would otherwise misclassify a
+                # healthy session as lost (found by independent review
+                # 2026-09-07).
+                logger.exception(
+                    "supervision: watch_disabled ingest failed for session %s", session.id,
+                )
         self.completion_queue.put({
             **self._watch_event_base(session),
             "type": "watch_disabled",

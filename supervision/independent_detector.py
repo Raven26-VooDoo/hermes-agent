@@ -1,8 +1,38 @@
 """Independent PID-identity detector. Persists incidents only; never delivers."""
 from __future__ import annotations
-import argparse, json, os, subprocess, time
+import argparse, json, os, sqlite3, subprocess, time
 from pathlib import Path
 from supervision.incident_pipeline import ingest
+
+def worker_run_outcome(ledger_db: Path, task_id: str, run_id: str, *, timeout: float, interval: float) -> str | None:
+    """Poll task_runs for a terminal outcome after the worker PID disappears.
+
+    A PID vanishing means the process exited -- for ANY reason, including a
+    completely normal, successful finish. Without this check every clean task
+    completion looked identical to a crash and fired a false worker_lost
+    incident. Returns the outcome string once task_runs records one, or None
+    if nothing terminal shows up within the grace window (a genuine anomaly:
+    the worker is gone but the dispatcher never recorded why).
+    """
+    try:
+        run_pk = int(run_id)
+    except (TypeError, ValueError):
+        return None
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            with sqlite3.connect(str(ledger_db), timeout=5.0) as conn:
+                row = conn.execute(
+                    "SELECT outcome FROM task_runs WHERE id=? AND task_id=?",
+                    (run_pk, task_id),
+                ).fetchone()
+        except sqlite3.Error:
+            row = None
+        if row is not None and row[0]:
+            return str(row[0])
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(interval)
 
 def process_start_identity(pid: int) -> str | None:
     try:
@@ -16,6 +46,15 @@ def process_start_identity(pid: int) -> str | None:
 
 def same_process(pid: int, expected_start: str) -> bool:
     return bool(expected_start) and process_start_identity(pid) == expected_start
+
+# A single failed ps(1) call (EPERM, transient timeout under host load, `ps`
+# briefly unavailable) looked identical to real process death and fired
+# immediately on one poll -- exactly the condition most likely under the kind
+# of host stress that's also worth watching accurately (found by independent
+# review 2026-09-07). Require consecutive negative polls before treating it
+# as genuine. At the default 0.1s interval this is a ~0.3-0.4s debounce,
+# negligible against the ≤30s detection requirement.
+CONSECUTIVE_DEATH_POLLS = 4
 
 def main() -> int:
     parser=argparse.ArgumentParser()
@@ -37,15 +76,20 @@ def main() -> int:
     source = f'independent-detector:{args.task_id}:{args.run_id}:{os.getpid()}:{incarnation}'
     args.ready_file.write_text(json.dumps({'pid':os.getpid(),'pgid':os.getpgid(0),'start':incarnation,'source':source}))
     cursor=1; observer_reported=False
+    observer_fail_streak=0; worker_fail_streak=0
     while True:
-        observer_alive=same_process(args.observer_pid,args.observer_start)
-        worker_alive=same_process(args.worker_pid,args.worker_start)
-        if not observer_alive and not observer_reported:
+        observer_fail_streak = 0 if same_process(args.observer_pid,args.observer_start) else observer_fail_streak+1
+        worker_fail_streak = 0 if same_process(args.worker_pid,args.worker_start) else worker_fail_streak+1
+        if observer_fail_streak >= CONSECUTIVE_DEATH_POLLS and not observer_reported:
             ingest(args.ledger_db, {'source':source,'cursor':cursor,
                 'task_id':args.task_id,'run_id':args.run_id,
                 'event_id':args.event_id + ':observer','cause':'observer_lost'})
             cursor += 1; observer_reported=True
-        if not worker_alive:
+        if worker_fail_streak >= CONSECUTIVE_DEATH_POLLS:
+            outcome = worker_run_outcome(args.ledger_db, args.task_id, args.run_id,
+                                          timeout=2.0, interval=0.1)
+            if outcome == 'completed':
+                return 0
             ingest(args.ledger_db, {'source':source,'cursor':cursor,
                 'task_id':args.task_id,'run_id':args.run_id,
                 'event_id':args.event_id,'cause':'worker_lost'})

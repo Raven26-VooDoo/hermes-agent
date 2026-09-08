@@ -281,6 +281,18 @@ def purge_stale_done_notify_subs(conn: sqlite3.Connection, *, max_age_days: int 
     if days <= 0:
         return 0
     cutoff = int(time.time()) - days * 86400
+    # A stale-notify-sub row with a still-undelivered supervision incident
+    # must never be purged out from under it -- once purged, no route will
+    # ever match that incident again and it's permanently orphaned (found by
+    # independent review 2026-09-07). The supervision layer's own outbox
+    # table may not exist yet on a board that has never used it.
+    has_outbox_table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='outbox'"
+    ).fetchone() is not None
+    pending_outbox_clause = (
+        " AND t.id NOT IN (SELECT task_id FROM outbox WHERE state != 'acknowledged')"
+        if has_outbox_table else ""
+    )
     with _kb.write_txn(conn):
         cur = conn.execute(
             "DELETE FROM kanban_notify_subs WHERE task_id IN ("
@@ -290,7 +302,8 @@ def purge_stale_done_notify_subs(conn: sqlite3.Connection, *, max_age_days: int 
             "  (SELECT MAX(e.created_at) FROM task_events e"
             "   WHERE e.task_id = t.id),"
             "  t.completed_at, t.created_at, 0"
-            " ) < ?)",
+            " ) < ?"
+            f"{pending_outbox_clause})",
             (cutoff,),
         )
     return int(cur.rowcount or 0)

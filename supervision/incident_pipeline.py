@@ -12,12 +12,23 @@ from pathlib import Path
 
 TTL_NS = 600_000_000_000
 DEFAULT_BOARD = "c2"
+# outbox.state/route/lease_* stay as informational, best-effort bookkeeping
+# only ("has at least one route ever delivered this") -- NOT the delivery
+# gate. A task can have more than one live kanban_notify_subs row (e.g. both
+# Telegram and Slack watching the same task), and each one must independently
+# receive every incident. outbox_deliveries is the real per-route gate: a
+# route can claim/ack a given outbox row exactly once, regardless of what any
+# OTHER route has already done with that same row. Without this, once any one
+# subscriber acknowledged an incident the row left 'pending' globally and
+# every other live subscriber silently never saw it (found by independent
+# review 2026-09-07, reproduced empirically).
 LEDGER_SCHEMA = """
 CREATE TABLE IF NOT EXISTS input_cursors(source TEXT PRIMARY KEY, cursor INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS processed_inputs(source TEXT NOT NULL, cursor INTEGER NOT NULL, task_id TEXT NOT NULL, run_id TEXT NOT NULL, event_id TEXT NOT NULL, cause TEXT NOT NULL, PRIMARY KEY(source,cursor));
 CREATE TABLE IF NOT EXISTS incidents(task_id TEXT NOT NULL, run_id TEXT NOT NULL, event_id TEXT NOT NULL, cause TEXT NOT NULL, accepted_ns INTEGER NOT NULL, PRIMARY KEY(task_id,run_id,event_id,cause));
 CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, run_id TEXT NOT NULL, event_id TEXT NOT NULL, cause TEXT NOT NULL, occurrence_ns INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'pending', route TEXT, lease_ns INTEGER, lease_until_ns INTEGER, UNIQUE(task_id,run_id,event_id,cause,occurrence_ns));
-CREATE TABLE IF NOT EXISTS receipts(outbox_id INTEGER PRIMARY KEY, acknowledged_ns INTEGER NOT NULL, route TEXT NOT NULL, FOREIGN KEY(outbox_id) REFERENCES outbox(id));
+CREATE TABLE IF NOT EXISTS outbox_deliveries(outbox_id INTEGER NOT NULL, route TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'leased', lease_ns INTEGER NOT NULL, lease_until_ns INTEGER NOT NULL, acknowledged_ns INTEGER, PRIMARY KEY(outbox_id,route), FOREIGN KEY(outbox_id) REFERENCES outbox(id));
+CREATE TABLE IF NOT EXISTS receipts(outbox_id INTEGER NOT NULL, route TEXT NOT NULL, acknowledged_ns INTEGER NOT NULL, PRIMARY KEY(outbox_id,route), FOREIGN KEY(outbox_id) REFERENCES outbox(id));
 CREATE TABLE IF NOT EXISTS ledger_clock(singleton INTEGER PRIMARY KEY CHECK(singleton=1), mode TEXT NOT NULL CHECK(mode IN ('os','test')), test_now_ns INTEGER, last_now_ns INTEGER NOT NULL DEFAULT 0);
 INSERT OR IGNORE INTO ledger_clock(singleton,mode,test_now_ns,last_now_ns) VALUES(1,'os',NULL,0);
 """
@@ -46,10 +57,27 @@ def db_path_from_conn(conn) -> Path | None:
     return None
 
 
-def has_pending_outbox(conn, task_id: str) -> bool:
+def has_pending_outbox(conn, task_id: str, *, route: str | None = None) -> bool:
+    """Whether this task has an outbox row not yet delivered.
+
+    With ``route`` given: scoped to that specific subscriber (an outbox row
+    another route already fully acknowledged still counts as pending here,
+    since this route hasn't delivered it yet -- the per-route fan-out gate).
+    Without ``route``: any row not yet acknowledged by anyone at all
+    (legacy/global check, used only where no specific subscriber is known).
+    """
     names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if "outbox" not in names:
         return False
+    if route:
+        if "outbox_deliveries" not in names:
+            return False
+        row = conn.execute(
+            "SELECT 1 FROM outbox o WHERE o.task_id=? AND NOT EXISTS ("
+            "SELECT 1 FROM outbox_deliveries d WHERE d.outbox_id=o.id AND d.route=?) LIMIT 1",
+            (task_id, route),
+        ).fetchone()
+        return row is not None
     row = conn.execute(
         "SELECT 1 FROM outbox WHERE task_id=? AND state IN ('pending','leased') LIMIT 1",
         (task_id,),
@@ -123,13 +151,51 @@ def ingest(path: str | Path, event: dict) -> dict:
         return {"status": "duplicate" if duplicate else "enqueued", "identity": identity}
 
 
+def encode_route_part(value: str) -> str:
+    """Escape a single route component so ``:`` inside it can never be mistaken
+    for the field separator (e.g. a Matrix room id like ``!abc:matrix.org``
+    legitimately contains a colon). Round-trips exactly with ``_split_route``."""
+    return str(value).replace("\\", "\\\\").replace(":", "\\:")
+
+
+def _split_route(route: str) -> list[str]:
+    """Split on UNESCAPED ``:`` only, then unescape each resulting part."""
+    parts: list[str] = []
+    current: list[str] = []
+    i = 0
+    text = str(route or "")
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\" and i + 1 < len(text):
+            current.append(text[i + 1])
+            i += 2
+        elif ch == ":":
+            parts.append("".join(current))
+            current = []
+            i += 1
+        else:
+            current.append(ch)
+            i += 1
+    parts.append("".join(current))
+    return parts
+
+
 def _parse_route(route: str) -> tuple[str, str, str]:
-    """Canonical production route: ``platform:chat_id[:thread_id]``.
+    """Canonical production route: ``platform:chat_id[:thread_id]``, each
+    component escaped via ``encode_route_part``.
 
     Delivery mode is not part of the route identity; it is read from the matching
     kanban_notify_subs row so notify vs notify+wake vs wake stays operator-owned.
+
+    A naive ``str.split(':')`` here was ambiguous for any chat/thread id that
+    itself legitimately contains a colon (Matrix room ids: ``!abc:server``) --
+    it silently misrouted (dropped) that platform's own incidents, and could
+    make a just-deleted subscription's route string collide with a different,
+    unrelated live subscription's row (found by independent review
+    2026-09-07). Splitting on unescaped colons only, with each component
+    escaped by the builder (``route_for_sub``), removes the ambiguity.
     """
-    parts = [p.strip() for p in str(route or "").split(":")]
+    parts = [p.strip() for p in _split_route(route)]
     if len(parts) < 2 or not parts[0] or not parts[1]:
         raise PermissionError("delivery DISARMED: route must be platform:chat_id[:thread_id]")
     platform, chat_id = parts[0].lower(), parts[1]
@@ -155,6 +221,22 @@ def _matching_notify_sub(conn, *, task_id: str, route: str) -> dict | None:
     return dict(row) if row is not None else None
 
 
+def route_is_approved(path: str | Path, *, task_id: str, route: str) -> bool:
+    """Public, read-only, right-now liveness check for one exact route/task.
+
+    Meant to be called again immediately before the actual send -- claim-time
+    and ack-time checks alone leave a window where the real network send
+    happens using a subscription that was revoked in between (found by
+    independent review 2026-09-07). This doesn't close that window to zero
+    (the check and the send are still two separate steps), but it shrinks it
+    from "the whole claim-to-ack duration" to "one DB read immediately before
+    the send," which is the practical fix without holding a lock across a
+    network call.
+    """
+    with connect(path) as conn:
+        return _matching_notify_sub(conn, task_id=task_id, route=route) is not None
+
+
 def claim_delivery(
     path: str | Path,
     *,
@@ -163,23 +245,33 @@ def claim_delivery(
     lease_duration_ns: int = 30_000_000_000,
     task_id: str | None = None,
 ):
+    """Claim the next outbox row THIS route has not yet delivered.
+
+    Per-route gate: a row already acknowledged (or leased) by a DIFFERENT
+    route is still claimable here. Only this route's own outbox_deliveries
+    row decides whether it has already handled a given outbox id.
+    """
     if not approved or not route:
         raise PermissionError("delivery DISARMED: exact approved route required")
     with connect(path) as conn:
         conn.execute("BEGIN IMMEDIATE")
         now = _ledger_now(conn)
+        # Reclaim this route's own expired leases so a crashed/killed notifier
+        # doesn't strand its claim forever.
         conn.execute(
-            "UPDATE outbox SET state='pending',route=NULL,lease_ns=NULL,lease_until_ns=NULL "
-            "WHERE state='leased' AND lease_until_ns<=?",
-            (now,),
+            "DELETE FROM outbox_deliveries WHERE route=? AND state='leased' AND lease_until_ns<=?",
+            (route, now),
+        )
+        params: list = [route]
+        query = (
+            "SELECT o.* FROM outbox o WHERE NOT EXISTS ("
+            "SELECT 1 FROM outbox_deliveries d WHERE d.outbox_id=o.id AND d.route=?)"
         )
         if task_id:
-            row = conn.execute(
-                "SELECT * FROM outbox WHERE state='pending' AND task_id=? ORDER BY id LIMIT 1",
-                (task_id,),
-            ).fetchone()
-        else:
-            row = conn.execute("SELECT * FROM outbox WHERE state='pending' ORDER BY id LIMIT 1").fetchone()
+            query += " AND o.task_id=?"
+            params.append(task_id)
+        query += " ORDER BY o.id LIMIT 1"
+        row = conn.execute(query, params).fetchone()
         if row is None:
             conn.commit()
             return None
@@ -187,7 +279,14 @@ def claim_delivery(
             conn.rollback()
             raise PermissionError("delivery DISARMED: no matching kanban_notify_subs row for route")
         conn.execute(
-            "UPDATE outbox SET state='leased',route=?,lease_ns=?,lease_until_ns=? WHERE id=? AND state='pending'",
+            "INSERT INTO outbox_deliveries(outbox_id,route,state,lease_ns,lease_until_ns) "
+            "VALUES(?,?,'leased',?,?)",
+            (row["id"], route, now, now + lease_duration_ns),
+        )
+        # Best-effort legacy bookkeeping only -- never gates claim/ack.
+        conn.execute(
+            "UPDATE outbox SET state='leased',route=?,lease_ns=?,lease_until_ns=? "
+            "WHERE id=? AND state!='acknowledged'",
             (route, now, now + lease_duration_ns, row["id"]),
         )
         conn.commit()
@@ -195,18 +294,39 @@ def claim_delivery(
 
 
 def acknowledge_delivery(path: str | Path, *, outbox_id: int, route: str, approved: bool = False) -> None:
+    """Acknowledge THIS route's delivery of one outbox row.
+
+    Independent of every other route's delivery state for the same row --
+    each live subscriber must get its own receipt.
+    """
     if not approved or not route:
         raise PermissionError("delivery DISARMED: exact approved route required")
     with connect(path) as conn:
         conn.execute("BEGIN IMMEDIATE")
         now = _ledger_now(conn)
-        row = conn.execute("SELECT state,route,task_id FROM outbox WHERE id=?", (outbox_id,)).fetchone()
-        if row is None or row["state"] != "leased" or row["route"] != route:
+        delivery = conn.execute(
+            "SELECT state, lease_until_ns FROM outbox_deliveries WHERE outbox_id=? AND route=?",
+            (outbox_id, route),
+        ).fetchone()
+        if delivery is None or delivery["state"] != "leased" or delivery["lease_until_ns"] <= now:
             raise ValueError("matching active lease required")
-        if _matching_notify_sub(conn, task_id=row["task_id"], route=route) is None:
+        outbox_row = conn.execute("SELECT task_id FROM outbox WHERE id=?", (outbox_id,)).fetchone()
+        if outbox_row is None:
+            raise ValueError("outbox row missing")
+        if _matching_notify_sub(conn, task_id=outbox_row["task_id"], route=route) is None:
             conn.rollback()
             raise PermissionError("delivery DISARMED: no matching kanban_notify_subs row for route")
-        conn.execute("INSERT INTO receipts(outbox_id,acknowledged_ns,route) VALUES(?,?,?)", (outbox_id, now, route))
+        conn.execute(
+            "UPDATE outbox_deliveries SET state='acknowledged',acknowledged_ns=? WHERE outbox_id=? AND route=?",
+            (now, outbox_id, route),
+        )
+        conn.execute(
+            "INSERT INTO receipts(outbox_id,route,acknowledged_ns) VALUES(?,?,?) "
+            "ON CONFLICT(outbox_id,route) DO UPDATE SET acknowledged_ns=excluded.acknowledged_ns",
+            (outbox_id, route, now),
+        )
+        # Sticky best-effort legacy flag: once anyone has acknowledged, leave
+        # it 'acknowledged' rather than flipping back on a later route's claim.
         conn.execute("UPDATE outbox SET state='acknowledged' WHERE id=?", (outbox_id,))
         conn.commit()
 

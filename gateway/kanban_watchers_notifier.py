@@ -185,7 +185,8 @@ class _Collector:
         if not events:
             try:
                 from supervision.incident_pipeline import has_pending_outbox
-                pending = has_pending_outbox(conn, sub["task_id"])
+                from supervision.runtime import route_for_sub
+                pending = has_pending_outbox(conn, sub["task_id"], route=route_for_sub(sub))
             except Exception:
                 pending = False
             if not pending:
@@ -539,35 +540,53 @@ class _KanbanNotification:
         return True
 
     async def _deliver_supervision_incidents(self) -> None:
-        """Drain the C2-board outbox through this live kanban_notify_subs row."""
+        """Drain the C2-board outbox through this live kanban_notify_subs row.
+
+        The whole body is deliberately wrapped in one broad try/except: this
+        method runs inside the shared per-tick delivery loop alongside every
+        OTHER live subscription's normal delivery (see the loop's own "one bad
+        subscription must not block the rest of the tick" invariant). A prior
+        version let an exception from drain_outbox_for_task propagate past
+        this point, which could silently skip delivery for every other
+        unrelated task/board still pending in that same tick (found by
+        independent review 2026-09-07) -- exactly the failure mode this
+        supervision layer exists to prevent, just moved one layer up.
+        """
         try:
             from supervision.runtime import (
                 acknowledge_claimed,
                 drain_outbox_for_task,
                 format_incident_message,
+                route_still_approved,
             )
-        except Exception:
-            return
-        rows = drain_outbox_for_task(self.task_id, self.sub, board=self.board_slug)
-        if not rows:
-            return
-        for row in rows:
-            if str(row.get("task_id")) != str(self.task_id):
-                continue
-            msg = format_incident_message(row, title=self.title)
-            try:
+            rows = drain_outbox_for_task(self.task_id, self.sub, board=self.board_slug)
+            if not rows:
+                return
+            for row in rows:
+                if str(row.get("task_id")) != str(self.task_id):
+                    continue
+                # Re-check liveness immediately before the real send -- the
+                # claim above only proved the subscription was live at claim
+                # time, which can be a while before this actual network call.
+                if not route_still_approved(self.task_id, self.sub, board=self.board_slug):
+                    logger.warning(
+                        "kanban notifier: subscription for %s no longer live; "
+                        "not sending supervision incident %s",
+                        self.task_id, row.get("id"),
+                    )
+                    continue
+                msg = format_incident_message(row, title=self.title)
                 class _Incident:
                     kind = "status"
                     payload = {"status": row.get("cause"), "summary": msg}
                 await self._send_event(_Incident(), msg)
                 acknowledge_claimed(row, self.sub, board=self.board_slug)
                 self.clear_failures()
-            except Exception as exc:
-                logger.warning(
-                    "kanban notifier: supervision incident delivery failed for %s: %s",
-                    self.task_id, exc,
-                )
-                return
+        except Exception as exc:
+            logger.warning(
+                "kanban notifier: supervision incident delivery failed for %s: %s",
+                self.task_id, exc,
+            )
 
     async def deliver(self) -> None:
         try:
