@@ -794,9 +794,14 @@ class _CrashSweep:
 
     crashed: list[str] = field(default_factory=list)
     rate_limited: list[str] = field(default_factory=list)
-    # ``(task_id, pid, claimer, protocol_violation, error_text)``: accounted
-    # after the txn via ``_record_task_failure`` (needs its own write_txn).
-    crash_details: list[tuple[str, int, str, bool, str]] = field(default_factory=list)
+    # ``(task_id, pid, claimer, protocol_violation, error_text, run_id)``:
+    # accounted after the txn via ``_record_task_failure`` (needs its own
+    # write_txn). run_id is captured here, inside the same reclaim txn that
+    # calls ``_end_run`` (which nulls tasks.current_run_id as part of
+    # closing the run) -- a caller that re-queries current_run_id AFTER this
+    # txn commits always gets None, silently breaking any identity that
+    # depends on the real run id (found by a fifth independent review pass).
+    crash_details: list[tuple[str, int, str, bool, str, Optional[int]]] = field(default_factory=list)
     # Worker-exit observer payloads, fired only after every reclaim/accounting
     # txn has committed.
     exited_hook_payloads: list[dict] = field(default_factory=list)
@@ -869,7 +874,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection) -> _CrashSweep:
             else:
                 sweep.crashed.append(row["id"])
                 sweep.crash_details.append(
-                    (row["id"], pid, row["claim_lock"], dead.protocol_violation, dead.error_text)
+                    (row["id"], pid, row["claim_lock"], dead.protocol_violation, dead.error_text, run_id)
                 )
     return sweep
 
@@ -884,10 +889,10 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
     """
     auto_blocked: list[str] = []
     fp_counts: dict[str, int] = {}
-    for _, _, _, _, err_text in crash_details:
+    for _, _, _, _, err_text, _ in crash_details:
         fp = _error_fingerprint(err_text)
         fp_counts[fp] = fp_counts.get(fp, 0) + 1
-    for tid, pid, claimer, protocol_violation, error_text in crash_details:
+    for tid, pid, claimer, protocol_violation, error_text, _run_id in crash_details:
         if protocol_violation:
             streak = _protocol_violation_streak(conn, tid)
             trow = conn.execute("SELECT max_retries FROM tasks WHERE id = ?", (tid,)).fetchone()
@@ -945,13 +950,20 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
     ``_last_rate_limited`` attribute (the return stays crashed-only).
     """
     sweep = _reclaim_dead_workers(conn)
-    for tid, pid, claimer, _protocol_violation, _error_text in sweep.crash_details:
+    for tid, pid, claimer, _protocol_violation, _error_text, ended_run_id in sweep.crash_details:
         try:
             from supervision.runtime import note_worker_lost
-            run_row = conn.execute(
-                "SELECT current_run_id FROM tasks WHERE id = ?", (tid,),
-            ).fetchone()
-            run_id = str(run_row[0] if run_row and run_row[0] is not None else pid)
+            # Must use the run_id captured INSIDE _reclaim_dead_workers's own
+            # txn, not re-query tasks.current_run_id here: _end_run already
+            # nulled that column as part of closing the run, before this txn
+            # even committed, so re-querying it always fell back to the PID.
+            # spawn_independent_detector's event_id uses the real run_id, so
+            # the two paths' identities never matched and ingest()'s TTL
+            # dedup could never collapse them -- a single crash produced two
+            # separate operator notifications instead of one (found by a
+            # fifth independent review pass, reproduced against the real
+            # code).
+            run_id = str(ended_run_id if ended_run_id is not None else pid)
             note_worker_lost(
                 task_id=tid,
                 run_id=run_id,

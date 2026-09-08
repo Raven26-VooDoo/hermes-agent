@@ -360,3 +360,122 @@ def test_gc_exemption_counts_only_acknowledged_deliveries_not_merely_leased(tmp_
         f"must not let the GC purge its subscribers: purged={purged}, remaining={remaining}"
     )
     assert len(remaining) == 2
+
+
+def test_gc_exemption_survives_subscriber_churn(tmp_path, monkeypatch):
+    """The second version of the GC-orphan fix compared an aggregate
+    acknowledged-delivery COUNT against a live-subscriber COUNT. Under
+    subscriber churn -- one route unsubscribes after acknowledging, a
+    brand-new route subscribes and has never seen the incident -- the
+    counts can coincide (1 ack, 1 live sub) even though the NEW subscriber
+    never received anything, and the sub was purged anyway. Found by a
+    fifth independent review pass, reproduced. The fix must check that
+    EVERY currently-live route specifically has its own acknowledged
+    delivery, not just that the counts happen to match."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_notify as kbn
+    from supervision.incident_pipeline import claim_delivery
+
+    db_path = tmp_path / "gc-churn.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    kb.init_db()
+
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="churned subscribers", assignee="worker")
+        kbn.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat-old")
+
+        result = ingest(db_path, {
+            "source": "test", "cursor": 1, "task_id": tid, "run_id": "1",
+            "event_id": f"worker-{tid}-1", "cause": "worker_lost",
+        })
+        assert result["status"] == "enqueued"
+
+        route_old = route_for_sub({"task_id": tid, "platform": "telegram", "chat_id": "chat-old", "thread_id": ""})
+        claimed = claim_delivery(db_path, route=route_old, approved=True, task_id=tid)
+        assert claimed is not None
+        acknowledge_delivery(db_path, outbox_id=claimed["id"], route=route_old, approved=True)
+
+        # chat-old unsubscribes; a brand-new chat-new subscribes. It has
+        # never seen this incident.
+        kbn.remove_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat-old")
+        kbn.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat-new")
+
+        old_ts = int(time.time()) - 31 * 86400
+        conn.execute("UPDATE tasks SET status='done', completed_at=? WHERE id=?", (old_ts, tid))
+        conn.commit()
+
+        purged = kbn.purge_stale_done_notify_subs(conn, max_age_days=30)
+        remaining = [
+            dict(r) for r in conn.execute("SELECT * FROM kanban_notify_subs WHERE task_id=?", (tid,))
+        ]
+    finally:
+        conn.close()
+
+    assert purged == 0, (
+        "chat-new never received the incident and must not be purged just "
+        f"because chat-old's earlier ack happens to match the live-sub count: "
+        f"purged={purged}, remaining={remaining}"
+    )
+    assert len(remaining) == 1
+    assert remaining[0]["chat_id"] == "chat-new"
+
+
+def test_rate_limited_is_a_clean_worker_exit_outcome():
+    """A worker that hits a provider rate/billing wall deliberately exits
+    with KANBAN_RATE_LIMIT_EXIT_CODE -- the dispatcher's own
+    _record_task_failure explicitly treats this as neutral, not a task
+    failure. Without this in the allowlist, every routine rate-limit pause
+    still fired a false worker_lost alert. Found by a fifth independent
+    review pass."""
+    from supervision.independent_detector import CLEAN_WORKER_EXIT_OUTCOMES
+    assert "rate_limited" in CLEAN_WORKER_EXIT_OUTCOMES
+
+
+def test_crash_detection_uses_the_real_run_id_not_the_worker_pid(tmp_path, monkeypatch):
+    """detect_crashed_workers re-queried tasks.current_run_id AFTER
+    _reclaim_dead_workers's own txn had already committed -- but that txn's
+    _end_run call nulls current_run_id as part of closing the run, so the
+    re-query always returned None and silently fell back to the OS pid.
+    spawn_independent_detector uses the REAL run_id for its own event_id,
+    so the two paths' identities never matched and the intended dedup
+    (documented since round 1: 'harmlessly deduplicated against the
+    dispatcher's own report if both fire') could never actually collapse
+    them -- a single crash produced two separate operator notifications.
+    Found by a fifth independent review pass, reproduced against the real
+    dispatch code."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_dispatch as kbd
+
+    db_path = tmp_path / "crash-run-id.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    monkeypatch.setattr(kbd._kb, "_host_prefix", lambda: "testhost:")
+    monkeypatch.setattr(kbd._kb, "_pid_alive", lambda pid: False)
+    monkeypatch.setattr(kbd._kb, "_resolve_crash_grace_seconds", lambda: 0)
+    kb.init_db()
+
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="crashing worker", assignee="worker")
+        claimed = kb.claim_task(conn, tid, ttl_seconds=60)
+        assert claimed is not None
+        real_run_id = claimed.current_run_id
+        assert real_run_id is not None
+        fake_pid = 999999
+        conn.execute(
+            "UPDATE tasks SET worker_pid=?, claim_lock=? WHERE id=?",
+            (fake_pid, "testhost:whatever", tid),
+        )
+        conn.commit()
+
+        sweep = kbd._reclaim_dead_workers(conn)
+        assert sweep.crash_details, "the dead worker must be captured as a crash"
+        _tid, _pid, _claimer, _protocol_violation, _error_text, captured_run_id = sweep.crash_details[0]
+        assert captured_run_id == real_run_id, (
+            "crash_details must carry the SAME run_id spawn_independent_detector "
+            f"would have used, not fall back to the pid: {captured_run_id!r} != {real_run_id!r}"
+        )
+    finally:
+        conn.close()

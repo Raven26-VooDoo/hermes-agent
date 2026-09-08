@@ -9,23 +9,29 @@ from supervision.incident_pipeline import ingest
 # (kanban_block -> outcome='blocked'), handing off for review
 # (kanban_request_review -> outcome='review_requested'), a reviewer sending
 # work back to the implementer (kanban_request_changes ->
-# outcome='changes_requested'), or self-scheduling a resume
-# (outcome='scheduled'). Confirmed against every outcome= call site in
-# hermes_cli/kanban_db.py AND kanban_db_dispatch.py, and cross-checked
-# against the codebase's own two independent outcome-classification tables
+# outcome='changes_requested'), self-scheduling a resume
+# (outcome='scheduled'), or hitting a provider rate/billing wall
+# (outcome='rate_limited' -- the worker itself deliberately exits with
+# KANBAN_RATE_LIMIT_EXIT_CODE when it recognizes the failure as a quota
+# wall; the dispatcher's own _record_task_failure explicitly treats this
+# as neutral, NOT a task failure, so the supervision layer must not treat
+# it as a crash either). Confirmed against every path that writes
+# task_runs.outcome across the whole repo (not just kanban_db.py), and
+# cross-checked against the codebase's own outcome-classification tables
 # (kanban_db.py's _RUN_OUTCOME_TERMINAL_STATUS, goals.py's
-# _KANBAN_TERMINAL_STATUSES), which already treat all five of these as
-# legitimate clean terminal handoffs.
+# _KANBAN_TERMINAL_STATUSES, kanban_db_dispatch.py's
+# _classify_worker_exit), which already treat these as legitimate clean
+# terminal handoffs.
 #
-# This allowlist has been incomplete twice already: the first version only
-# suppressed 'completed' (missed blocked/review_requested/scheduled, found
-# by a second independent review); the second version then still missed
-# changes_requested (found by a fourth independent review, after a third
-# pass had already re-verified the first four and declared it complete).
-# Deliberately an explicit allowlist, not "everything except the known
-# failure outcomes": an unrecognized future outcome value should keep
-# firing the alert (report-by-default is the safe failure direction for a
-# supervision system) rather than silently joining an inverted exclude list.
+# This allowlist has been incomplete THREE times already: v1 only
+# suppressed 'completed'; v2 added blocked/review_requested/scheduled but
+# missed changes_requested; v3 added that but missed rate_limited -- each
+# time found by the NEXT independent review pass, after the previous pass
+# had already declared it complete. Deliberately an explicit allowlist,
+# not "everything except the known failure outcomes": an unrecognized
+# future outcome value should keep firing the alert (report-by-default is
+# the safe failure direction for a supervision system) rather than
+# silently joining an inverted exclude list.
 #
 # Confirmed intentionally excluded, not merely overlooked: 'reclaimed' (the
 # DISPATCHER detected the worker as dead and reclaimed the task -- exactly
@@ -37,6 +43,7 @@ from supervision.incident_pipeline import ingest
 # 'crashed'/'timed_out'/'spawn_failed' (genuine failures).
 CLEAN_WORKER_EXIT_OUTCOMES = frozenset({
     "completed", "blocked", "review_requested", "changes_requested", "scheduled",
+    "rate_limited",
 })
 
 

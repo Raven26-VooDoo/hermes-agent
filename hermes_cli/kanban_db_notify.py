@@ -281,64 +281,94 @@ def purge_stale_done_notify_subs(conn: sqlite3.Connection, *, max_age_days: int 
     if days <= 0:
         return 0
     cutoff = int(time.time()) - days * 86400
+    candidate_task_ids = [
+        row[0] for row in conn.execute(
+            "SELECT t.id FROM tasks t"
+            " WHERE t.status IN ('done', 'blocked')"
+            " AND COALESCE("
+            "  (SELECT MAX(e.created_at) FROM task_events e WHERE e.task_id = t.id),"
+            "  t.completed_at, t.created_at, 0"
+            " ) < ?",
+            (cutoff,),
+        )
+    ]
+    if not candidate_task_ids:
+        return 0
+
     # A stale-notify-sub row with a still-undelivered supervision incident
     # must never be purged out from under it -- once purged, no route will
     # ever match that incident again and it's permanently orphaned (found by
     # independent review 2026-09-07). The supervision layer's own outbox
     # table may not exist yet on a board that has never used it.
     #
-    # This must NOT check outbox.state: that legacy column is sticky and
-    # flips to 'acknowledged' as soon as ANY ONE live subscriber acknowledges
-    # a row, even while a DIFFERENT live subscriber for the same task has
-    # never claimed it via outbox_deliveries -- checking it here reintroduced
-    # the exact orphan bug this exemption exists to prevent (found by a
-    # second independent review, reproduced: with two live subscribers where
-    # only one had acknowledged, both subscriptions were still deleted).
-    # Compare each outbox row's real per-route delivery count against the
-    # task's current live-subscriber count instead: if fewer routes have
-    # delivered than there are live subscribers, someone still hasn't
-    # received it. This is deliberately a conservative undercount check
-    # (it can over-retain briefly if subscribers changed between claims) --
-    # over-retaining a sub a little longer is harmless; deleting one with a
-    # pending incident is not.
+    # This must check the EXACT live route, not an aggregate count: two
+    # earlier count-based versions were each independently found broken.
+    # v1 compared outbox.state (sticky, flips to 'acknowledged' the moment
+    # ANY ONE subscriber acks -- a second, different live subscriber's own
+    # undelivered incident didn't protect its subscription). v2 compared
+    # per-route ACKNOWLEDGED-delivery count against live-subscriber count,
+    # which is still wrong under subscriber churn: unsubscribe chat-OLD
+    # (who had acknowledged) then subscribe a brand-new chat-NEW (who has
+    # never seen the incident) -- the counts (1 ack, 1 live sub) coincide
+    # even though chat-NEW never received anything, and the sub got purged
+    # anyway (found by a third independent review pass, reproduced). Only
+    # checking that EVERY currently-live route specifically has its OWN
+    # acknowledged delivery closes this for good.
     has_outbox_table = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='outbox'"
     ).fetchone() is not None
     has_deliveries_table = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='outbox_deliveries'"
     ).fetchone() is not None
+
     if has_outbox_table and has_deliveries_table:
-        # Count only ACKNOWLEDGED deliveries -- a 'leased' row means some
-        # subscriber has claimed but not yet actually delivered the
-        # incident (e.g. its notifier crashed mid-send). Counting 'leased'
-        # as if it were 'acknowledged' let every live subscriber claim the
-        # same incident and get GC'd before any of them ever truly received
-        # it (found by a third independent review pass).
-        pending_outbox_clause = (
-            " AND t.id NOT IN ("
-            "  SELECT o.task_id FROM outbox o"
-            "  WHERE (SELECT COUNT(*) FROM outbox_deliveries d WHERE d.outbox_id = o.id AND d.state='acknowledged')"
-            "        < (SELECT COUNT(*) FROM kanban_notify_subs s WHERE s.task_id = o.task_id)"
-            " )"
-        )
+        from supervision.runtime import route_for_sub
+        exempt_task_ids: set = set()
+        for task_id in candidate_task_ids:
+            outbox_ids = [
+                r[0] for r in conn.execute("SELECT id FROM outbox WHERE task_id=?", (task_id,))
+            ]
+            if not outbox_ids:
+                continue  # this task never had a supervision incident -- nothing to protect
+            live_subs = conn.execute(
+                "SELECT platform, chat_id, thread_id FROM kanban_notify_subs WHERE task_id=?",
+                (task_id,),
+            ).fetchall()
+            for platform, chat_id, thread_id in live_subs:
+                route = route_for_sub({
+                    "task_id": task_id, "platform": platform,
+                    "chat_id": chat_id, "thread_id": thread_id,
+                })
+                for outbox_id in outbox_ids:
+                    acked = conn.execute(
+                        "SELECT 1 FROM outbox_deliveries WHERE outbox_id=? AND route=? AND state='acknowledged'",
+                        (outbox_id, route),
+                    ).fetchone()
+                    if acked is None:
+                        exempt_task_ids.add(task_id)
+                        break
+                if task_id in exempt_task_ids:
+                    break
+        purge_task_ids = [tid for tid in candidate_task_ids if tid not in exempt_task_ids]
     elif has_outbox_table:
         # outbox exists but outbox_deliveries doesn't (older schema) -- fall
         # back to the coarser, still-safe-direction global check.
-        pending_outbox_clause = " AND t.id NOT IN (SELECT task_id FROM outbox WHERE state != 'acknowledged')"
+        exempt_task_ids = {
+            row[0] for row in conn.execute(
+                "SELECT DISTINCT task_id FROM outbox WHERE state != 'acknowledged'"
+            )
+        }
+        purge_task_ids = [tid for tid in candidate_task_ids if tid not in exempt_task_ids]
     else:
-        pending_outbox_clause = ""
+        purge_task_ids = candidate_task_ids
+
+    if not purge_task_ids:
+        return 0
+    placeholders = ",".join("?" for _ in purge_task_ids)
     with _kb.write_txn(conn):
         cur = conn.execute(
-            "DELETE FROM kanban_notify_subs WHERE task_id IN ("
-            " SELECT t.id FROM tasks t"
-            " WHERE t.status IN ('done', 'blocked')"
-            " AND COALESCE("
-            "  (SELECT MAX(e.created_at) FROM task_events e"
-            "   WHERE e.task_id = t.id),"
-            "  t.completed_at, t.created_at, 0"
-            " ) < ?"
-            f"{pending_outbox_clause})",
-            (cutoff,),
+            f"DELETE FROM kanban_notify_subs WHERE task_id IN ({placeholders})",
+            purge_task_ids,
         )
     return int(cur.rowcount or 0)
 
