@@ -96,14 +96,37 @@ def worker_run_outcome(ledger_db: Path, task_id: str, run_id: str, *, timeout: f
         time.sleep(interval)
 
 def process_start_identity(pid: int) -> str | None:
+    """Start-time identity of a live, non-zombie process, or None.
+
+    A killed process becomes a zombie (state 'Z') until its real parent
+    reaps it via waitpid -- and until that happens, ``ps -p <pid>`` keeps
+    reporting it as present, with its ORIGINAL start time, indistinguishable
+    from a genuinely running process. This detector is deliberately spawned
+    in its own process group (so a crashing worker can't take it down too),
+    which also means it is NOT the worker's parent and cannot reap it
+    itself -- it can only watch. Without this check it kept polling a `ps`
+    that kept lying, and never noticed a direct SIGKILL until the
+    dispatcher's own, much slower periodic sweep happened to reap the
+    zombie first: confirmed live, a real kill took 51 seconds to be
+    detected instead of the ~2-3s this loop is designed for (found via an
+    actual end-to-end kill test, 2026-09-09, not just code review).
+    ``ps -o stat=`` reports 'Z' for a zombie immediately, before reaping --
+    treating that state as "not really there" closes the gap.
+    """
     try:
         result = subprocess.run(
-            ["ps", "-p", str(pid), "-o", "lstart="], capture_output=True,
+            ["ps", "-p", str(pid), "-o", "stat=,lstart="], capture_output=True,
             text=True, timeout=2, check=True)
     except (OSError, subprocess.SubprocessError):
         return None
-    value = result.stdout.strip()
-    return value or None
+    line = result.stdout.strip()
+    if not line:
+        return None
+    stat, _, start = line.partition(" ")
+    if stat.startswith("Z"):
+        return None
+    start = start.strip()
+    return start or None
 
 def same_process(pid: int, expected_start: str) -> bool:
     return bool(expected_start) and process_start_identity(pid) == expected_start

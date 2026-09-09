@@ -88,6 +88,15 @@ def spawn_independent_detector(
         return existing.pid
     worker_start = _process_start(int(worker_pid))
     if not worker_start:
+        # Since process_start_identity() now treats a zombie as "not really
+        # there" (2026-09-09 fix), a worker that crashes essentially
+        # instantly -- already a zombie in the dispatcher's own process
+        # table by the time this runs -- fails closed here instead of
+        # spawning a detector. That detector would have been doomed anyway:
+        # its own poll loop would see the same permanently-stale ps state
+        # forever and never fire, so this narrow race still ultimately
+        # depends on the dispatcher's own slower crash sweep as backstop,
+        # same as before this fix (found by independent review).
         logger.debug("supervision: worker %s has no start identity; detector not spawned", worker_pid)
         return None
     if db_path is None and conn is not None:
