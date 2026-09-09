@@ -1219,6 +1219,15 @@ class AIAgent(
         """Record the first guardrail decision that should stop this turn."""
         if decision.should_halt and self._tool_guardrail_halt_decision is None:
             self._tool_guardrail_halt_decision = decision
+            try:
+                from agent.medic_signals import record_tool_guardrail_halt
+                record_tool_guardrail_halt(
+                    getattr(self, "session_id", None) or "",
+                    action=decision.action, code=decision.code,
+                    tool_name=decision.tool_name, count=decision.count,
+                )
+            except Exception:
+                pass  # Recording must never affect the real guardrail halt.
 
     def _toolguard_controlled_halt_response(self, decision: ToolGuardrailDecision) -> str:
         return (
