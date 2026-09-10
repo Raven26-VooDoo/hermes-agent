@@ -108,22 +108,34 @@ def test_log_medic_tier0_outcome_logs_visibly_on_unconfirmed_voodoo_delivery(cap
 
 
 def _real_kanban_conn(tasks, comments=(), runs=()):
-    """tasks: list of (id, assignee, status, started_at) or (..., created_by).
-    Same real schema/shape agent.medic_watcher.check_mission_silence itself expects -- the
-    relevance check now DELEGATES to that real function, not a re-derived proxy, so its own test
-    fixture must match that function's real schema, not a simplified stand-in. runs: list of
+    """tasks: list of (id, assignee, status, started_at), (..., created_by), or
+    (..., created_by, current_run_id). Same real schema/shape agent.medic_watcher.check_mission_silence
+    itself expects -- the relevance check now DELEGATES to that real function, not a re-derived
+    proxy, so its own test fixture must match that function's real schema, not a simplified
+    stand-in. current_run_id defaults to a real, non-NULL fake run id (1) when status == 'running'
+    and NULL otherwise, matching real kanban data and preserving every existing test's own intent
+    (see agent.medic_watcher's own _kanban_db fixture for the identical rationale). runs: list of
     (task_id, started_at) -- real task_runs rows; empty by default (falls back to tasks.started_at,
     matching every test that doesn't care about re-claim history)."""
     import sqlite3
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
     conn.execute(
-        "CREATE TABLE tasks(id TEXT PRIMARY KEY, assignee TEXT, status TEXT, started_at REAL, created_by TEXT)"
+        "CREATE TABLE tasks(id TEXT PRIMARY KEY, assignee TEXT, status TEXT, started_at REAL, "
+        "created_by TEXT, current_run_id INTEGER)"
     )
     conn.execute("CREATE TABLE task_comments(id INTEGER PRIMARY KEY, task_id TEXT, created_at REAL)")
     conn.execute("CREATE TABLE task_runs(id INTEGER PRIMARY KEY, task_id TEXT, started_at REAL)")
-    normalized = [t if len(t) == 5 else (*t, None) for t in tasks]
-    conn.executemany("INSERT INTO tasks VALUES (?, ?, ?, ?, ?)", normalized)
+
+    def _normalize(t):
+        if len(t) == 6:
+            return t
+        if len(t) == 5:
+            return (*t, 1 if t[2] == "running" else None)
+        return (*t, None, 1 if t[2] == "running" else None)
+
+    normalized = [_normalize(t) for t in tasks]
+    conn.executemany("INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?)", normalized)
     conn.executemany("INSERT INTO task_comments(task_id, created_at) VALUES (?, ?)", comments)
     conn.executemany("INSERT INTO task_runs(task_id, started_at) VALUES (?, ?)", runs)
     conn.commit()
@@ -183,6 +195,15 @@ def test_relevance_check_false_for_a_genuinely_silent_blocked_task():
     function entirely); only automated ladder escalation is restricted."""
     conn = _real_kanban_conn([("t_1", "tron", "blocked", 100.0)])  # no comments, started long ago
     check = _medic_incident_relevance_check(conn, now=1000.0 + 999999.0)  # arbitrarily long silence
+    assert check(_incident("mission_silence", "t_1")) is False
+
+
+def test_relevance_check_false_for_a_running_task_with_no_current_run_id():
+    """t_b95821c1 acceptance criterion 4/5: status == 'running' alone is not sufficient -- a
+    genuine data inconsistency (no real current_run_id) must fail closed to 'not escalation
+    eligible,' the same as blocked. Direct regression for the real cases the correction cites."""
+    conn = _real_kanban_conn([("t_1", "tron", "running", 100.0, None, None)])  # running, but no current run
+    check = _medic_incident_relevance_check(conn, now=1000.0 + 999999.0)
     assert check(_incident("mission_silence", "t_1")) is False
 
 

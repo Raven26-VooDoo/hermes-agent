@@ -4714,6 +4714,14 @@ def _medic_incident_relevance_check(kanban_conn: Any, *, now: Optional[float] = 
     # it), not something paging oracle or a Claude worker repeatedly can fix. Fixed: escalation
     # eligibility additionally requires the task's real, current status to be `running` --
     # `MissionSilencePulse.status` already carries this, no extra query needed.
+    #
+    # THIRD independent finding (t_b95821c1, ULTRON design decision, live-traced by ORACLE against
+    # this install's own real board: t_254c44e8, t_6a3bfc75, t_9b70b742): `status == 'running'`
+    # alone is not sufficient -- a genuine data inconsistency (status says running, but
+    # `current_run_id` is NULL, i.e. no real current run pointer at all) must fail closed to "not
+    # an active worker" too, the same as `blocked`. `MissionSilencePulse.is_active_worker` already
+    # encodes both conditions (`status == 'running' AND current_run_id is not None`) -- checking it
+    # directly closes this gap without a second query.
     from gateway.medic_watcher import check_mission_silence
 
     now = time.time() if now is None else now
@@ -4727,7 +4735,7 @@ def _medic_incident_relevance_check(kanban_conn: Any, *, now: Optional[float] = 
             try:
                 escalation_eligible_task_ids = {
                     pulse.task_id for pulse in check_mission_silence(kanban_conn, now=now)
-                    if pulse.silent and pulse.status == "running"
+                    if pulse.silent and pulse.is_active_worker
                 }
             except Exception:
                 logger.exception(

@@ -50,19 +50,42 @@ _TRIGGER_DESCRIPTIONS = {
     "tool_guardrail": "hit a tool-guardrail circuit breaker",
     "stale_child": "has a stale delegated child",
     "process_loss": "process appears to have died",
-    "mission_silence": "has gone silent on an active task",
 }
+
+# mission_silence's own wording is NOT in the fixed dict above -- it depends on whether the task
+# is a genuine active worker, resolved separately in tier0_alert_text (see its own docstring).
+_MISSION_SILENCE_ACTIVE_WORKER_TEXT = "has gone silent on an active task"
+_MISSION_SILENCE_BLOCKED_ATTENTION_TEXT = (
+    "is blocked and has gone silent -- needs review, not necessarily an active worker"
+)
 
 
 def _trigger_description(trigger_kind: str) -> str:
     return _TRIGGER_DESCRIPTIONS.get(trigger_kind, f"triggered a {trigger_kind} signal")
 
 
-def tier0_alert_text(incident: Incident) -> str:
+def tier0_alert_text(incident: Incident, *, is_active_worker: Optional[bool] = None) -> str:
     """Deliberately minimal, never predictive -- the plan doc's own locked "Tier 0 alert
-    content" rules: which agent, what triggered it, "MEDIC is responding." Full stop."""
+    content" rules: which agent, what triggered it, "MEDIC is responding." Full stop.
+
+    ``is_active_worker`` only matters for ``mission_silence`` incidents -- found by independent
+    review (t_b95821c1, an ULTRON design decision, live-traced by ORACLE against this install's
+    own real board: t_254c44e8, t_6a3bfc75, t_9b70b742): real blocked/no-current-run tasks were
+    uniformly described as "gone silent on an ACTIVE task," implying an unreachable active worker
+    needing revival, when they were genuinely blocked awaiting a human decision -- not silently-
+    stalled active execution. This does NOT stop blocked/stalled work from being surfaced at all
+    (VooDoo's own original "surface aged blocked work" purpose is preserved, unchanged) -- only the
+    framing changes. ``None`` (unknown/couldn't determine, e.g. the caller's own kanban lookup
+    failed) deliberately gets the SAME safe, non-presumptive wording as ``False`` -- never defaults
+    to the more alarming "active worker" framing when uncertain, matching this whole codebase's
+    "can't prove it either way -> don't claim it" discipline.
+    """
+    if incident.trigger_kind == "mission_silence":
+        description = _MISSION_SILENCE_ACTIVE_WORKER_TEXT if is_active_worker else _MISSION_SILENCE_BLOCKED_ATTENTION_TEXT
+    else:
+        description = _trigger_description(incident.trigger_kind)
     return (
-        f"MEDIC — {incident.session_id} {_trigger_description(incident.trigger_kind)}. "
+        f"MEDIC — {incident.session_id} {description}. "
         f"MEDIC is responding. (incident {incident.incident_id})"
     )
 
@@ -149,6 +172,37 @@ async def _send_and_readback(
     return provider_message_id, read_back_chat_id, readback_text, None
 
 
+def _mission_silence_is_active_worker(incident: Incident, *, board: Optional[str]) -> Optional[bool]:
+    """Fresh, live lookup at SEND time (not a value captured back at detection time) -- matches
+    this whole build's "never trust stale data" discipline even more strictly than baking a
+    snapshot into the ledger would: the task's real status could have changed in the moments
+    between the watcher tick opening the incident and this async send actually running.
+
+    Only meaningful for ``mission_silence`` (``incident.session_id`` is a real kanban task_id only
+    for that trigger kind). Returns ``None`` -- never raises -- on any lookup failure, missing
+    task, or a non-mission_silence incident; ``tier0_alert_text`` already treats ``None`` with the
+    same safe, non-presumptive wording as ``False``, so a failed lookup here can never accidentally
+    upgrade a report to the more alarming "active worker" framing.
+    """
+    if incident.trigger_kind != "mission_silence":
+        return None
+    try:
+        from hermes_cli.kanban_db_connect import connect_closing
+        with connect_closing(board=board) as conn:
+            row = conn.execute(
+                "SELECT status, current_run_id FROM tasks WHERE id = ?", (incident.session_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            return row["status"] == "running" and row["current_run_id"] is not None
+    except Exception:
+        logger.exception(
+            "medic_notify: could not determine active-worker status for incident %r; "
+            "using the safe, non-presumptive Tier 0 wording", incident.incident_id,
+        )
+        return None
+
+
 def _dispatch_team_notice(
     *, incident_id: str, title: str, body: str, board: Optional[str] = None,
 ) -> tuple[Optional[str], Optional[str], Optional[str]]:
@@ -201,7 +255,8 @@ async def send_tier0_alert(
     """
     from gateway.config import Platform
 
-    text = tier0_alert_text(incident)
+    is_active_worker = _mission_silence_is_active_worker(incident, board=board)
+    text = tier0_alert_text(incident, is_active_worker=is_active_worker)
     attempted_at = datetime.now(timezone.utc)
 
     slack_home = None

@@ -225,9 +225,15 @@ def test_multiple_sessions_sorted_worst_first():
 # window." Real kanban schema, real sqlite3.
 
 def _kanban_db(tasks, comments=(), runs=()):
-    """tasks: list of (id, assignee, status, started_at) or (id, assignee, status, started_at,
-    created_by) -- created_by defaults to NULL (not MEDIC) when the 4-tuple form is used, matching
-    the real kanban schema's own nullable created_by column.
+    """tasks: list of (id, assignee, status, started_at), (id, assignee, status, started_at,
+    created_by), or (id, assignee, status, started_at, created_by, current_run_id) -- created_by
+    defaults to NULL (not MEDIC) when omitted, matching the real kanban schema's own nullable
+    created_by column. current_run_id defaults to a real, non-NULL fake run id (1) when the task's
+    status is 'running' and NULL otherwise -- matching real kanban data (a genuine active worker
+    has a current run pointer; a blocked/done/other task normally does not) and preserving every
+    EXISTING test's own real intent (a 'running' task is a genuine active worker unless a test
+    explicitly says otherwise via the 6-tuple form -- see t_b95821c1's own "status running but
+    current_run_id NULL must fail closed" contract, tested explicitly below, not by this default).
     comments: list of (task_id, created_at).
     runs: list of (task_id, started_at) -- real task_runs rows (a new one per claim/re-claim in
     the real schema); empty by default, matching every EXISTING test's real intent (no re-claim
@@ -235,7 +241,8 @@ def _kanban_db(tasks, comments=(), runs=()):
     exactly as before this fix -- these tests need no changes."""
     conn = sqlite3.connect(":memory:")
     conn.execute(
-        "CREATE TABLE tasks(id TEXT PRIMARY KEY, assignee TEXT, status TEXT, started_at REAL, created_by TEXT)"
+        "CREATE TABLE tasks(id TEXT PRIMARY KEY, assignee TEXT, status TEXT, started_at REAL, "
+        "created_by TEXT, current_run_id INTEGER)"
     )
     conn.execute(
         "CREATE TABLE task_comments(id INTEGER PRIMARY KEY, task_id TEXT, created_at REAL)"
@@ -243,8 +250,16 @@ def _kanban_db(tasks, comments=(), runs=()):
     conn.execute(
         "CREATE TABLE task_runs(id INTEGER PRIMARY KEY, task_id TEXT, started_at REAL)"
     )
-    normalized = [t if len(t) == 5 else (*t, None) for t in tasks]
-    conn.executemany("INSERT INTO tasks VALUES (?, ?, ?, ?, ?)", normalized)
+
+    def _normalize(t):
+        if len(t) == 6:
+            return t
+        if len(t) == 5:
+            return (*t, 1 if t[2] == "running" else None)
+        return (*t, None, 1 if t[2] == "running" else None)
+
+    normalized = [_normalize(t) for t in tasks]
+    conn.executemany("INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?)", normalized)
     conn.executemany("INSERT INTO task_comments(task_id, created_at) VALUES (?, ?)", comments)
     conn.executemany("INSERT INTO task_runs(task_id, started_at) VALUES (?, ?)", runs)
     conn.commit()
@@ -289,6 +304,60 @@ def test_done_and_review_tasks_are_not_watched_for_silence():
     ])
     pulses = check_mission_silence(conn, now=1000.0 + 999999)
     assert pulses == []
+
+
+# ── is_active_worker classification (t_b95821c1, ULTRON design decision, found live on this
+# install: real blocked/no-current-run tasks -- t_254c44e8, t_6a3bfc75, t_9b70b742 -- were
+# misrouted as "an unreachable ACTIVE worker" needing revival) ──
+
+def test_a_running_task_with_a_real_current_run_is_an_active_worker():
+    conn = _kanban_db([("t1", "tron", "running", 1000.0, None, 42)])
+    pulses = check_mission_silence(conn, now=1000.0 + 999999, silence_after_seconds=0)
+    assert pulses[0].is_active_worker is True
+    assert pulses[0].current_run_id == 42
+
+
+def test_blocked_with_no_current_run_is_never_an_active_worker():
+    """Acceptance criterion 1: blocked+no-current-run excluded from active-worker framing --
+    still silence-flagged (the surfacing purpose is preserved), just never called an active
+    worker needing revival."""
+    conn = _kanban_db([("t1", "tron", "blocked", 1000.0, None, None)])
+    pulses = check_mission_silence(conn, now=1000.0 + 999999, silence_after_seconds=1800.0)
+    assert pulses[0].silent is True  # still surfaced
+    assert pulses[0].is_active_worker is False  # but never framed as an active worker
+
+
+def test_running_but_stale_current_run_is_still_detected_as_silent():
+    """Acceptance criterion 2: running+current-run stale must still be caught -- the correction
+    narrows FRAMING, it must never regress genuine detection."""
+    conn = _kanban_db([("t1", "tron", "running", 1000.0, None, 7)])
+    pulses = check_mission_silence(conn, now=1000.0 + 999999, silence_after_seconds=1800.0)
+    assert pulses[0].silent is True
+    assert pulses[0].is_active_worker is True
+
+
+def test_running_status_with_a_null_current_run_id_fails_closed():
+    """Acceptance criterion 4: inconsistent status/run identity (status says running, but there
+    is genuinely no current run pointer) must fail closed to 'not an active worker' -- the exact
+    real-world case this correction exists for: status alone is not sufficient ground truth."""
+    conn = _kanban_db([("t1", "tron", "running", 1000.0, None, None)])
+    pulses = check_mission_silence(conn, now=1000.0 + 999999, silence_after_seconds=1800.0)
+    assert pulses[0].is_active_worker is False
+    assert pulses[0].silent is True  # still surfaced as blocked-attention, not silently dropped
+
+
+def test_the_three_real_misrouted_cases_from_t_b95821c1_are_reproduced_and_fixed():
+    """Direct regression test for the exact real cases MEGAMIND's correction card cites:
+    t_254c44e8, t_6a3bfc75, t_9b70b742 -- all blocked, all current_run_id NULL."""
+    conn = _kanban_db([
+        ("t_254c44e8", "quality", "blocked", 1000.0, None, None),
+        ("t_6a3bfc75", "platform", "blocked", 1000.0, None, None),
+        ("t_9b70b742", "platform", "blocked", 1000.0, None, None),
+    ])
+    pulses = check_mission_silence(conn, now=1000.0 + 999999, silence_after_seconds=1800.0)
+    assert len(pulses) == 3
+    assert all(p.is_active_worker is False for p in pulses)
+    assert all(p.silent is True for p in pulses)  # still surfaced, per the card's own contract
 
 
 def test_only_the_most_recent_comment_counts_not_the_first():

@@ -150,9 +150,11 @@ class MissionSilencePulse:
     task_id: str
     assignee: str | None
     status: str
+    current_run_id: int | None
     last_reported_at: float | None
     seconds_since_report: float | None
     silent: bool
+    is_active_worker: bool
 
 
 def check_mission_silence(
@@ -190,7 +192,7 @@ def check_mission_silence(
     placeholders = ",".join("?" for _ in _SILENCE_WATCHED_STATUSES)
     rows = conn.execute(
         f"""
-        SELECT t.id, t.assignee, t.status,
+        SELECT t.id, t.assignee, t.status, t.current_run_id,
                (SELECT MAX(r.started_at) FROM task_runs r WHERE r.task_id = t.id) AS run_started_at,
                t.started_at AS task_started_at,
                (SELECT MAX(c.created_at) FROM task_comments c WHERE c.task_id = t.id) AS last_comment_at
@@ -220,9 +222,22 @@ def check_mission_silence(
 
     pulses: list[MissionSilencePulse] = []
     for row in rows:
-        task_id, assignee, status, run_started_at, task_started_at, last_comment_at = (
-            row[0], row[1], row[2], row[3], row[4], row[5],
+        task_id, assignee, status, current_run_id, run_started_at, task_started_at, last_comment_at = (
+            row[0], row[1], row[2], row[3], row[4], row[5], row[6],
         )
+        # Ground truth (t_b95821c1, ULTRON design decision, found live on this install: real
+        # blocked/no-current-run tasks -- t_254c44e8, t_6a3bfc75, t_9b70b742 -- were misrouted as
+        # "an unreachable ACTIVE worker" needing revival, when they were genuinely blocked awaiting
+        # a human decision, not silently-stalled active execution). A task counts as a genuine
+        # active worker ONLY when its status says running AND it actually has a current run
+        # pointer -- "status == running" alone is not sufficient: a data inconsistency (status
+        # says running, current_run_id is NULL -- no real run to speak of) must fail closed to
+        # "not an active worker," never silently trusted as one. `blocked` is never an active
+        # worker by construction (no current execution, by definition). This does NOT change
+        # whether the task is silence-flagged at all (Tier 0 still surfaces aged blocked work,
+        # VooDoo's own original "surface it" purpose is preserved) -- only whether it's framed and
+        # treated as "an active worker gone silent" versus "blocked, needs governance attention."
+        is_active_worker = status == "running" and current_run_id is not None
         # Converted independently, not as one list comprehension/COALESCE over these columns -- a
         # comprehension aborts entirely on the FIRST bad value, discarding a perfectly good one
         # right alongside it (found by independent review: a corrupt started_at silently threw
@@ -240,13 +255,16 @@ def check_mission_silence(
             if v is not None
         ]
         if not candidates:
-            pulses.append(MissionSilencePulse(task_id, assignee, status, None, None, silent=False))
+            pulses.append(MissionSilencePulse(
+                task_id, assignee, status, current_run_id, None, None,
+                silent=False, is_active_worker=is_active_worker,
+            ))
             continue
         last_reported_at = max(candidates)
         seconds_since = now - last_reported_at
         pulses.append(MissionSilencePulse(
-            task_id, assignee, status, last_reported_at, seconds_since,
-            silent=seconds_since >= silence_after_seconds,
+            task_id, assignee, status, current_run_id, last_reported_at, seconds_since,
+            silent=seconds_since >= silence_after_seconds, is_active_worker=is_active_worker,
         ))
     pulses.sort(key=lambda p: (p.seconds_since_report is None, -(p.seconds_since_report or 0)))
     return pulses
