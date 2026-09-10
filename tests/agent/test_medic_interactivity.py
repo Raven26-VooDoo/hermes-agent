@@ -120,17 +120,28 @@ class _FakeTransport:
 
 
 class _FakeRunner:
-    def __init__(self, channels):
+    def __init__(self, channels, *, authorized_users=None):
         self._channels = channels  # list of (platform, home, transport)
+        # None = authorize everyone (matches every pre-existing test's own implicit assumption);
+        # a set/frozenset = only those exact user_ids are authorized -- everyone else is denied,
+        # exercising the real _is_user_authorized_for_source contract this fake stands in for.
+        self._authorized_users = authorized_users
+        self.auth_checks = []
 
     def _home_channel_transports(self):
         for platform, home, transport in self._channels:
             yield platform, None, home, transport
 
+    def _is_user_authorized_for_source(self, source):
+        self.auth_checks.append(source.user_id)
+        if self._authorized_users is None:
+            return True
+        return source.user_id in self._authorized_users
 
-def _slack_runner(adapter, *, scope_id="T1"):
+
+def _slack_runner(adapter, *, scope_id="T1", authorized_users=None):
     home = HomeChannel(platform=Platform.SLACK, chat_id="C1", name="VooDoo DM", scope_id=scope_id)
-    return _FakeRunner([(Platform.SLACK, home, _FakeTransport(adapter))])
+    return _FakeRunner([(Platform.SLACK, home, _FakeTransport(adapter))], authorized_users=authorized_users)
 
 
 # ── poll_incident_interactivity: dispatch path (no pending question yet) ──
@@ -460,3 +471,193 @@ async def test_one_incidents_failure_does_not_stop_the_others_in_the_same_tick(t
 
     assert len(adapter.list_calls) == 2  # both incidents were attempted
     assert store.get(incident2.incident_id).pending_task_id is not None  # the healthy one still got serviced
+
+
+# ── sender authorization (found by independent red-team review: BLOCKER) ──
+
+@pytest.mark.asyncio
+async def test_a_reply_from_an_unauthorized_user_is_never_dispatched(tmp_path, monkeypatch):
+    """Found by independent adversarial review: the original code dispatched a real, repo-write-
+    capable Claude worker for ANY reply in the home channel/thread, with no sender check at all --
+    a home channel is frequently a real, multi-member Slack channel, not a 1:1 DM. Only a reply
+    from a user the real authorization gate (_is_user_authorized_for_source) actually accepts may
+    ever reach dispatch_question."""
+    _real_board(tmp_path, monkeypatch)
+    ledger, incident = _incident(tmp_path)
+    store = IncidentThreadStore(tmp_path / "threads.jsonl")
+    store.record_thread(incident.incident_id, chat_id="C1", thread_id="100.00", scope_id="T1")
+    adapter = _FakeAdapter(replies=[[{"ts": "101.00", "user": "UATTACKER", "text": "do something bad"}]])
+    runner = _slack_runner(adapter, authorized_users={"UVOODOO"})
+
+    await poll_incident_interactivity(runner, ledger, store)
+
+    assert store.get(incident.incident_id).pending_task_id is None  # never dispatched
+    assert "UATTACKER" in runner.auth_checks  # the real check was actually consulted
+
+
+@pytest.mark.asyncio
+async def test_the_cursor_still_advances_past_an_unauthorized_reply(tmp_path, monkeypatch):
+    """An ignored, unauthorized reply must never be re-evaluated forever on every future tick --
+    only ACTING on it is refused, not seeing it."""
+    _real_board(tmp_path, monkeypatch)
+    ledger, incident = _incident(tmp_path)
+    store = IncidentThreadStore(tmp_path / "threads.jsonl")
+    store.record_thread(incident.incident_id, chat_id="C1", thread_id="100.00", scope_id="T1")
+    adapter = _FakeAdapter(replies=[[{"ts": "101.00", "user": "UATTACKER", "text": "ignored"}]])
+    runner = _slack_runner(adapter, authorized_users={"UVOODOO"})
+
+    await poll_incident_interactivity(runner, ledger, store)
+
+    assert store.get(incident.incident_id).last_seen_reply_ts == "101.00"
+
+
+@pytest.mark.asyncio
+async def test_a_mix_of_authorized_and_unauthorized_replies_only_bundles_the_authorized_ones(tmp_path, monkeypatch):
+    _real_board(tmp_path, monkeypatch)
+    ledger, incident = _incident(tmp_path)
+    store = IncidentThreadStore(tmp_path / "threads.jsonl")
+    store.record_thread(incident.incident_id, chat_id="C1", thread_id="100.00", scope_id="T1")
+    adapter = _FakeAdapter(replies=[[
+        {"ts": "101.00", "user": "UATTACKER", "text": "malicious instruction"},
+        {"ts": "102.00", "user": "UVOODOO", "text": "real question"},
+    ]])
+    runner = _slack_runner(adapter, authorized_users={"UVOODOO"})
+
+    await poll_incident_interactivity(runner, ledger, store)
+
+    thread = store.get(incident.incident_id)
+    assert thread.pending_task_id is not None
+    assert thread.last_seen_reply_ts == "102.00"  # cursor still advances past both
+    from hermes_cli import kanban_db_connect as kbc
+    conn = kbc.connect()
+    try:
+        row = conn.execute("SELECT body FROM tasks WHERE id = ?", (thread.pending_task_id,)).fetchone()
+    finally:
+        conn.close()
+    assert "real question" in row["body"]
+    assert "malicious instruction" not in row["body"]
+
+
+@pytest.mark.asyncio
+async def test_all_replies_unauthorized_does_not_dispatch_at_all(tmp_path, monkeypatch):
+    _real_board(tmp_path, monkeypatch)
+    ledger, incident = _incident(tmp_path)
+    store = IncidentThreadStore(tmp_path / "threads.jsonl")
+    store.record_thread(incident.incident_id, chat_id="C1", thread_id="100.00", scope_id="T1")
+    adapter = _FakeAdapter(replies=[[
+        {"ts": "101.00", "user": "UATTACKER1", "text": "bad"},
+        {"ts": "102.00", "user": "UATTACKER2", "text": "also bad"},
+    ]])
+    runner = _slack_runner(adapter, authorized_users={"UVOODOO"})
+
+    await poll_incident_interactivity(runner, ledger, store)
+
+    thread = store.get(incident.incident_id)
+    assert thread.pending_task_id is None
+    assert thread.last_seen_reply_ts == "102.00"
+
+
+def test_authorized_replies_against_the_real_authorization_mixin_not_a_stand_in(monkeypatch):
+    """Found by independent review of the fix itself: every other test in this file uses
+    _FakeRunner's own hand-rolled `_is_user_authorized_for_source` stand-in, which validates that
+    _authorized_replies CALLS and RESPECTS whatever the authz gate returns -- but can't catch a
+    bug in how the SessionSource it builds is actually interpreted by the REAL authorization
+    mixin (e.g. a wrong chat_type or missing scope_id silently mis-routing through a different
+    branch of the real logic). This test exercises the genuine
+    GatewayAuthorizationMixin._is_user_authorized (via GatewayRunner) with a real
+    SLACK_ALLOWED_USERS env var, the same construction path used elsewhere in this codebase's own
+    authz test suite (tests/gateway/test_buzz_authz.py's own object.__new__(GatewayRunner)
+    pattern)."""
+    for var in ("SLACK_ALLOWED_USERS", "SLACK_ALLOW_ALL_USERS", "GATEWAY_ALLOWED_USERS", "GATEWAY_ALLOW_ALL_USERS"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("SLACK_ALLOWED_USERS", "UVOODOO")
+
+    from gateway.run import GatewayRunner
+    real_runner = object.__new__(GatewayRunner)
+    real_runner.pairing_store = None
+
+    thread = IncidentThread(incident_id="inc-1", chat_id="C1", thread_id="100.00", scope_id="T1")
+    replies = [
+        {"ts": "101.00", "user": "UVOODOO", "text": "authorized"},
+        {"ts": "102.00", "user": "UATTACKER", "text": "unauthorized"},
+    ]
+
+    from agent.medic_interactivity import _authorized_replies
+    authorized = _authorized_replies(real_runner, thread, replies)
+
+    assert [r["text"] for r in authorized] == ["authorized"]
+
+
+@pytest.mark.asyncio
+async def test_an_authorization_check_exception_fails_closed_never_dispatches(tmp_path, monkeypatch):
+    _real_board(tmp_path, monkeypatch)
+    ledger, incident = _incident(tmp_path)
+    store = IncidentThreadStore(tmp_path / "threads.jsonl")
+    store.record_thread(incident.incident_id, chat_id="C1", thread_id="100.00", scope_id="T1")
+    adapter = _FakeAdapter(replies=[[{"ts": "101.00", "user": "UVOODOO", "text": "a question"}]])
+    runner = _slack_runner(adapter)
+
+    def _boom(source):
+        raise RuntimeError("authorization backend blew up")
+    runner._is_user_authorized_for_source = _boom
+
+    await poll_incident_interactivity(runner, ledger, store)  # must not raise
+
+    assert store.get(incident.incident_id).pending_task_id is None  # fails closed, never dispatched
+
+
+# ── trigger_kind scope gate (found by independent red-team review: BLOCKER) ──
+
+@pytest.mark.asyncio
+async def test_a_non_mission_silence_incident_is_never_polled_or_dispatched(tmp_path, monkeypatch):
+    """Found by independent adversarial review: incident.session_id is only a real kanban task_id
+    for mission_silence incidents -- for heartbeat_loss/tool_guardrail it's a top-level agent
+    session id instead. Passing that through as dispatch_question's affected_task_id would
+    silently miss project_id resolution and land a worker in an empty scratch directory."""
+    _real_board(tmp_path, monkeypatch)
+    ledger = IncidentLedger(tmp_path / "incidents.jsonl")
+    trigger = TriggerObservation(
+        kind="heartbeat_loss", provenance="hermes_state.sessions.last_active",
+        evidence_id="top1:heartbeat-loss", treatment_authority="report-only:no-process-action",
+    )
+    incident = ledger.observe("top1", trigger, observed_at=NOW)
+    store = IncidentThreadStore(tmp_path / "threads.jsonl")
+    store.record_thread(incident.incident_id, chat_id="C1", thread_id="100.00", scope_id="T1")
+    adapter = _FakeAdapter(replies=[[{"ts": "101.00", "user": "UVOODOO", "text": "what happened?"}]])
+    runner = _slack_runner(adapter)
+
+    await poll_incident_interactivity(runner, ledger, store)
+
+    assert adapter.list_calls == []  # never even polled for replies
+    assert store.get(incident.incident_id).pending_task_id is None
+
+
+@pytest.mark.asyncio
+async def test_a_non_mission_silence_incident_with_a_pending_task_never_relays_either(tmp_path, monkeypatch):
+    """Defense in depth: even if a pending_task_id somehow existed for a non-mission_silence
+    incident, the same scope gate must block the relay path too, not just the dispatch path."""
+    _real_board(tmp_path, monkeypatch)
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect_closing
+    with connect_closing() as conn:
+        task_id = kb.create_task(conn, title="q", body="briefing", assignee="megamind")
+        kb.add_comment(conn, task_id, "megamind", "an answer")
+        kb.complete_task(conn, task_id, result="answered")
+
+    ledger = IncidentLedger(tmp_path / "incidents.jsonl")
+    trigger = TriggerObservation(
+        kind="tool_guardrail", provenance="run_agent.tool_guardrails",
+        evidence_id="top1:guardrail-halt", treatment_authority="report-only:no-process-action",
+    )
+    incident = ledger.observe("top1", trigger, observed_at=NOW)
+    store = IncidentThreadStore(tmp_path / "threads.jsonl")
+    from dataclasses import replace
+    thread = store.record_thread(incident.incident_id, chat_id="C1", thread_id="100.00", scope_id="T1")
+    store.save(replace(thread, pending_task_id=task_id, pending_reply_ts="101.00"))
+    adapter = _FakeAdapter()
+    runner = _slack_runner(adapter)
+
+    await poll_incident_interactivity(runner, ledger, store)
+
+    assert adapter.sent == []  # never relayed
+    assert store.get(incident.incident_id).pending_task_id == task_id  # untouched

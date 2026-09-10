@@ -368,3 +368,126 @@ def test_ladder_loop_with_real_relevance_check_skips_non_mission_silence_debris(
     ]
 
     assert outcomes == [None]
+
+
+# ── interactivity in-flight guard (found by independent red-team review: BLOCKER) ──
+
+def test_log_medic_interactivity_outcome_clears_the_inflight_guard_on_success():
+    from gateway.run import _log_medic_interactivity_outcome
+    from types import SimpleNamespace
+
+    class _RealFuture:
+        def result(self):
+            return None
+
+    runner = SimpleNamespace(_medic_interactivity_poll_inflight=True)
+    _log_medic_interactivity_outcome(runner, _RealFuture())
+    assert runner._medic_interactivity_poll_inflight is False
+
+
+def test_log_medic_interactivity_outcome_clears_the_inflight_guard_on_exception(caplog):
+    """The guard must clear even when the poll itself raised -- otherwise a single failed poll
+    would permanently wedge two-way interactivity off for the rest of this gateway's uptime."""
+    import logging
+    from gateway.run import _log_medic_interactivity_outcome
+    from types import SimpleNamespace
+
+    class _BoomFuture:
+        def result(self):
+            raise RuntimeError("boom")
+
+    runner = SimpleNamespace(_medic_interactivity_poll_inflight=True)
+    with caplog.at_level(logging.ERROR, logger="gateway.run"):
+        _log_medic_interactivity_outcome(runner, _BoomFuture())
+    assert runner._medic_interactivity_poll_inflight is False
+    assert "MEDIC interactivity poll raised" in caplog.text
+
+
+def _stub_medic_tick_dependencies(monkeypatch, tmp_path):
+    """Stubs every real-resource dependency _housekeeping_medic_tick reaches for BEFORE the
+    interactivity-scheduling decision this test suite cares about, so the guard logic itself can
+    be exercised without a real SessionDB/kanban DB/event loop. Matches this file's own
+    established convention (see test_medic_tick_is_a_true_no_op_when_not_activated) of stubbing
+    at the exact module attribute a local import will resolve at call time."""
+    from types import SimpleNamespace
+    from gateway.medic_watcher import WatcherTickResult, MedicWatcherState
+
+    monkeypatch.setattr("gateway.medic_activation.is_medic_active", lambda runner: True)
+    monkeypatch.setattr(
+        "gateway.medic_watcher.run_watcher_tick",
+        lambda **kwargs: WatcherTickResult(state=MedicWatcherState(missed_heartbeat_cycles={}, last_signal_ts=0.0), new_incidents=()),
+    )
+    monkeypatch.setattr("hermes_state_registry.acquire", lambda: SimpleNamespace())
+    monkeypatch.setattr("hermes_state_registry.release_or_close", lambda db: None)
+
+    class _NullConn:
+        def __enter__(self):
+            return SimpleNamespace(execute=lambda *a, **k: SimpleNamespace(fetchall=lambda: [], fetchone=lambda: None))
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr("hermes_cli.kanban_db_connect.connect_closing", lambda **kwargs: _NullConn())
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+
+def test_housekeeping_tick_skips_scheduling_interactivity_poll_when_already_inflight(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from gateway.run import _housekeeping_medic_tick
+
+    _stub_medic_tick_dependencies(monkeypatch, tmp_path)
+    schedule_calls = []
+    monkeypatch.setattr("gateway.run.safe_schedule_threadsafe", lambda *a, **k: schedule_calls.append(a) or None)
+
+    runner = SimpleNamespace(config=SimpleNamespace(medic={}), _medic_interactivity_poll_inflight=True)
+
+    _housekeeping_medic_tick(runner, loop=None)  # must not raise
+
+    assert schedule_calls == []  # the poll was never scheduled -- one was already in flight
+    assert runner._medic_interactivity_poll_inflight is True  # untouched, still belongs to the earlier poll
+
+
+def test_housekeeping_tick_schedules_and_sets_the_inflight_guard_when_not_already_set(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from gateway.run import _housekeeping_medic_tick
+
+    _stub_medic_tick_dependencies(monkeypatch, tmp_path)
+    schedule_calls = []
+
+    class _FakeFuture:
+        def add_done_callback(self, cb):
+            self._cb = cb
+
+    def _fake_schedule(coro, loop, **kwargs):
+        coro.close()  # never actually run the real coroutine -- just observe that scheduling happened
+        schedule_calls.append(True)
+        return _FakeFuture()
+
+    monkeypatch.setattr("gateway.run.safe_schedule_threadsafe", _fake_schedule)
+    runner = SimpleNamespace(config=SimpleNamespace(medic={}))  # no _medic_interactivity_poll_inflight yet
+
+    _housekeeping_medic_tick(runner, loop=None)  # must not raise
+
+    assert schedule_calls == [True]  # the poll WAS scheduled
+    assert runner._medic_interactivity_poll_inflight is True  # set BEFORE scheduling, not after
+
+
+def test_housekeeping_tick_releases_the_guard_immediately_if_scheduling_itself_fails(tmp_path, monkeypatch):
+    """Found by independent review: scheduling can itself fail (e.g. no event loop) -- the
+    coroutine then never actually runs, so the done-callback that would normally clear the guard
+    never fires either. The guard must be released right here, not left permanently stuck True."""
+    from types import SimpleNamespace
+    from gateway.run import _housekeeping_medic_tick
+
+    _stub_medic_tick_dependencies(monkeypatch, tmp_path)
+
+    def _failed_schedule(coro, loop, **kwargs):
+        coro.close()
+        return None  # safe_schedule_threadsafe's own documented failure return
+
+    monkeypatch.setattr("gateway.run.safe_schedule_threadsafe", _failed_schedule)
+    runner = SimpleNamespace(config=SimpleNamespace(medic={}))
+
+    _housekeeping_medic_tick(runner, loop=None)  # must not raise
+
+    assert runner._medic_interactivity_poll_inflight is False

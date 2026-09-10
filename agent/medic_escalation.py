@@ -230,15 +230,22 @@ def dispatch_question(
     ladder's own single escalation per incident -- a distinct question asked five minutes later
     must dispatch a NEW worker, not silently return whichever task the ladder itself already
     created under its own fixed key.
+
+    ``question`` must already have passed the caller's own real sender-authorization check
+    (``agent.medic_interactivity._authorized_replies``) before reaching here -- this function
+    itself does not (and cannot) verify who asked. The briefing text below deliberately does NOT
+    hardcode a specific name ("VooDoo asked...") -- found by independent adversarial review, the
+    original version did, which was a genuine false-attribution risk (the actual sender-
+    authorization allowlist can legitimately include more than one real person).
     """
     return _dispatch(
         incident_id=incident_id,
         title=f"MEDIC — question on incident {incident_id}",
         briefing=(
-            f"VooDoo asked, on MEDIC's own incident alert thread: {question!r}\n\n"
+            f"An authorized user asked, on MEDIC's own incident alert thread: {question!r}\n\n"
             f"Investigate incident {incident_id} (affected task {affected_task_id}) and answer "
             "this question directly and concisely. Post your answer as a kanban comment on THIS "
-            "task when done -- MEDIC will relay it back to VooDoo on the same Slack thread."
+            "task when done -- MEDIC will relay it back to the same Slack thread."
         ),
         assignee=CLAUDE_REVIEW_ASSIGNEE, tier=f"question-{reply_ts}",
         affected_task_id=affected_task_id,

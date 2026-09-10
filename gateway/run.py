@@ -4535,16 +4535,27 @@ def _log_medic_tier0_outcome(incident_id: str, fut: Any) -> None:
         )
 
 
-def _log_medic_interactivity_outcome(fut: Any) -> None:
+def _log_medic_interactivity_outcome(runner: Any, fut: Any) -> None:
     """``add_done_callback`` target for the fire-and-forget interactivity poll -- logs any raise
     at a visible level rather than the DEBUG-only catch ``_housekeeping_chore`` applies to the
     synchronous scheduling call itself. ``poll_incident_interactivity`` is already exception-safe
     per-incident internally; a raise reaching here means the poll's own top-level setup (home-
-    channel discovery, ledger read) failed, not any single incident."""
+    channel discovery, ledger read) failed, not any single incident.
+
+    Also clears the in-flight guard set by ``_housekeeping_medic_tick`` before scheduling (see its
+    own comment) -- this runs on whichever thread completes the future (the event loop's own
+    thread, not the housekeeping thread that set the flag), but a plain bool attribute read/write
+    is atomic enough under the GIL for this best-effort dedup: the guard only needs to make
+    overlap RARE, not impossible, to close the real bug it was written for (found by independent
+    adversarial review: with zero guard, two overlapping polls could race on IncidentThreadStore's
+    own last-write-wins semantics, double-dispatching a Claude worker or double-posting a Slack
+    answer -- see agent/medic_interactivity.py's own module history)."""
     try:
         fut.result()
     except Exception:
         logger.error("MEDIC interactivity poll raised", exc_info=True)
+    finally:
+        runner._medic_interactivity_poll_inflight = False
 
 
 def _housekeeping_medic_tick(runner: Any, loop) -> None:
@@ -4610,12 +4621,30 @@ def _housekeeping_medic_tick(runner: Any, loop) -> None:
     # ticks after Tier 0 fired). Fire-and-forget, same reasoning as the Tier 0 sends above: a slow
     # Slack call or worker-answer check must never block the rest of this tick or the housekeeping
     # thread's other chores.
-    interactivity_fut = safe_schedule_threadsafe(
-        poll_incident_interactivity(runner, ledger, thread_store), loop, logger=logger,
-        log_message="MEDIC interactivity poll scheduling error",
-    )
-    if interactivity_fut is not None:
-        interactivity_fut.add_done_callback(_log_medic_interactivity_outcome)
+    #
+    # In-flight guard, found necessary by independent adversarial review: this fire-and-forget
+    # coroutine runs on the event loop independently of this synchronous tick function, which
+    # returns immediately after scheduling it. With 27+ real open incidents each requiring a
+    # sequential, network-bound Slack call inside poll_incident_interactivity's own per-incident
+    # loop, one pass can plausibly exceed this chore's own 60s cadence -- without a guard, tick
+    # N+1 would then schedule a SECOND, fully independent poll while the first is still running,
+    # both racing on the same IncidentThreadStore (which has no compare-and-swap across a
+    # read-decide-write cycle spanning two callers), able to double-dispatch a Claude worker for
+    # one question (orphaning the earlier one) or double-post the same relayed answer to Slack.
+    if getattr(runner, "_medic_interactivity_poll_inflight", False):
+        logger.debug("MEDIC interactivity poll still in flight from a previous tick -- skipping this tick's poll")
+    else:
+        runner._medic_interactivity_poll_inflight = True
+        interactivity_fut = safe_schedule_threadsafe(
+            poll_incident_interactivity(runner, ledger, thread_store), loop, logger=logger,
+            log_message="MEDIC interactivity poll scheduling error",
+        )
+        if interactivity_fut is not None:
+            interactivity_fut.add_done_callback(lambda f: _log_medic_interactivity_outcome(runner, f))
+        else:
+            # Scheduling itself failed (e.g. no event loop) -- the coroutine never actually ran,
+            # so the guard must be released immediately rather than left permanently stuck True.
+            runner._medic_interactivity_poll_inflight = False
 
     # Decision 10 ladder -- act on EVERY currently-open incident (not just this tick's
     # new_incidents), since tier progression spans many ticks (Tier 2->3 alone is a 30 minute
