@@ -1,22 +1,40 @@
 """MEDIC's top-level heartbeat check (gateway.medic_watcher), ECO-2026-000074 rebuild 2026-09-09.
 
-Pure read against sessions.last_activity_at -- no new heartbeat writer exists or is needed (see
-plan doc correction). Real schema, real sqlite3, not a mocked query interface.
+Pure read against sessions.last_activity_at, gated on an active session_turn_leases row -- no new
+heartbeat writer exists or is needed (see plan doc correction). Real schema, real sqlite3, not a
+mocked query interface.
 """
 from __future__ import annotations
 
 import sqlite3
 
-from gateway.medic_watcher import check_top_level_heartbeats
+from gateway.medic_watcher import check_mission_silence, check_top_level_heartbeats
+
+_HUGE_EXPIRY = 10**12  # far future -- "this session currently holds an active lease" in tests
+                       # that aren't specifically exercising lease expiry/absence themselves.
 
 
-def _db(rows):
-    """rows: list of (id, parent_session_id, ended_at, last_activity_at)."""
+def _db(rows, *, leased_ids=None):
+    """rows: list of (id, parent_session_id, ended_at, last_activity_at).
+
+    ``leased_ids``: session ids that hold an active, far-future-expiring lease. Defaults to every
+    row's id -- most tests here are about the staleness math, not the lease gate itself, and
+    should behave exactly as before that gate was added; tests of the gate itself pass a smaller
+    or empty set explicitly.
+    """
     conn = sqlite3.connect(":memory:")
     conn.execute(
         "CREATE TABLE sessions(id TEXT PRIMARY KEY, parent_session_id TEXT, ended_at REAL, last_activity_at REAL)"
     )
+    conn.execute(
+        "CREATE TABLE session_turn_leases(conversation_id TEXT PRIMARY KEY, holder TEXT, "
+        "acquired_at REAL, expires_at REAL)"
+    )
     conn.executemany("INSERT INTO sessions VALUES (?, ?, ?, ?)", rows)
+    for sid in (leased_ids if leased_ids is not None else [r[0] for r in rows]):
+        conn.execute(
+            "INSERT INTO session_turn_leases VALUES (?, 'test-holder', 0, ?)", (sid, _HUGE_EXPIRY)
+        )
     conn.commit()
     return conn
 
@@ -122,7 +140,7 @@ def test_typeerror_row_does_not_poison_the_sweep_either():
             return [("healthy", 990.0), ("typeerror-row", [1, 2, 3])]
 
     class _FakeSessionDB:
-        def execute(self_inner, _sql):
+        def execute(self_inner, _sql, _params=()):
             return _FakeCursor()
 
     pulses = check_top_level_heartbeats(_FakeSessionDB(), now=1000.0)
@@ -130,6 +148,56 @@ def test_typeerror_row_does_not_poison_the_sweep_either():
     assert by_id["healthy"].seconds_since_activity == 10.0
     assert by_id["typeerror-row"].stale is False
     assert by_id["typeerror-row"].last_activity_at is None
+
+
+def test_session_with_no_active_lease_is_never_stale_no_matter_how_idle():
+    """The actual bug found live: last_activity_at only ever updates DURING
+    an active turn, so it freezes the moment a turn ends and just holds
+    that value while a session correctly sits idle waiting for the next
+    human message -- for hours, potentially days. Without gating on an
+    active lease, this session would eventually look "stale" purely for
+    being a normal chat between messages, which is not a 911."""
+    conn = _db([("idle-between-messages", None, None, 1000.0)], leased_ids=[])
+    pulses = check_top_level_heartbeats(conn, now=1000.0 + 10 * 3600)  # 10 hours of normal idle
+    assert pulses == []  # not reported at all -- nothing is expected to be heartbeating right now
+
+
+def test_expired_lease_is_still_a_stale_candidate_not_excluded():
+    """Found by independent review, a real regression in the first version
+    of this fix: filtering on expires_at > now made a CRASHED process
+    permanently invisible -- its lease row is left behind, expired, forever
+    (DurableTurnLease.stop_refresher's own docstring: an expired-but-present
+    row IS the system's signal that stale-turn cleanup should reclaim it,
+    not evidence nothing is wrong). A lease row's mere presence -- expired
+    or not -- means a turn was in flight; only its own absence (a clean
+    release) means "nothing expected to heartbeat." This is the single
+    worst case (full process death) and must not be the one case this
+    check can never see."""
+    conn = sqlite3.connect(":memory:")
+    conn.execute(
+        "CREATE TABLE sessions(id TEXT PRIMARY KEY, parent_session_id TEXT, ended_at REAL, last_activity_at REAL)"
+    )
+    conn.execute(
+        "CREATE TABLE session_turn_leases(conversation_id TEXT PRIMARY KEY, holder TEXT, "
+        "acquired_at REAL, expires_at REAL)"
+    )
+    conn.execute("INSERT INTO sessions VALUES ('crashed', NULL, NULL, 1000.0)")
+    conn.execute("INSERT INTO session_turn_leases VALUES ('crashed', 'holder', 900.0, 1200.0)")  # expired by 'now'
+    conn.commit()
+    pulses = check_top_level_heartbeats(conn, now=2000.0, stale_after_seconds=300.0)
+    assert len(pulses) == 1
+    assert pulses[0].session_id == "crashed"
+    assert pulses[0].stale is True
+
+
+def test_actively_leased_session_is_still_correctly_evaluated_for_staleness():
+    """The gate must not swallow real stale-with-an-active-turn cases -- a
+    turn genuinely holding its lease but not making progress is exactly
+    what this check exists to catch."""
+    conn = _db([("stuck-mid-turn", None, None, 1000.0)], leased_ids=["stuck-mid-turn"])
+    pulses = check_top_level_heartbeats(conn, now=1000.0 + 301, stale_after_seconds=300.0)
+    assert len(pulses) == 1
+    assert pulses[0].stale is True
 
 
 def test_multiple_sessions_sorted_worst_first():
@@ -141,3 +209,115 @@ def test_multiple_sessions_sorted_worst_first():
     ])
     pulses = check_top_level_heartbeats(conn, now=1000.0)
     assert [p.session_id for p in pulses] == ["stalest", "medium", "fresh", "never-touched"]
+
+
+# ── check_mission_silence: the actual primary target (VooDoo direct, 2026-09-09) ──
+# Not "is the process alive" (supervision layer) and not "did this turn stall" (turn-liveness
+# watchdog) -- "has anyone actually reported anything on this active mission in a reasonable
+# window." Real kanban schema, real sqlite3.
+
+def _kanban_db(tasks, comments=()):
+    """tasks: list of (id, assignee, status, started_at).
+    comments: list of (task_id, created_at)."""
+    conn = sqlite3.connect(":memory:")
+    conn.execute(
+        "CREATE TABLE tasks(id TEXT PRIMARY KEY, assignee TEXT, status TEXT, started_at REAL)"
+    )
+    conn.execute(
+        "CREATE TABLE task_comments(id INTEGER PRIMARY KEY, task_id TEXT, created_at REAL)"
+    )
+    conn.executemany("INSERT INTO tasks VALUES (?, ?, ?, ?)", tasks)
+    conn.executemany("INSERT INTO task_comments(task_id, created_at) VALUES (?, ?)", comments)
+    conn.commit()
+    return conn
+
+
+def test_task_with_recent_comment_is_not_silent_even_if_started_long_ago():
+    conn = _kanban_db(
+        [("t1", "megamind", "running", 1000.0)],
+        comments=[("t1", 3500.0)],  # a report came in recently
+    )
+    pulses = check_mission_silence(conn, now=3600.0, silence_after_seconds=1800.0)
+    assert len(pulses) == 1
+    assert pulses[0].last_reported_at == 3500.0
+    assert pulses[0].seconds_since_report == 100.0
+    assert pulses[0].silent is False
+
+
+def test_task_with_no_comments_ever_is_judged_from_its_own_start_time():
+    conn = _kanban_db([("t1", "megamind", "running", 1000.0)])
+    pulses = check_mission_silence(conn, now=1000.0 + 1900, silence_after_seconds=1800.0)
+    assert pulses[0].last_reported_at == 1000.0
+    assert pulses[0].silent is True
+
+
+def test_this_is_the_exact_recurring_failure_hours_of_silence_on_delegated_work():
+    """VooDoo's own description, made concrete: a task delegated to a
+    director, something goes wrong, and it sits for HOURS with zero report
+    until asked. Must be flagged as silent."""
+    conn = _kanban_db([("t1", "tron", "blocked", 1000.0)])
+    three_hours_later = 1000.0 + 3 * 3600
+    pulses = check_mission_silence(conn, now=three_hours_later, silence_after_seconds=1800.0)
+    assert pulses[0].silent is True
+    assert pulses[0].seconds_since_report == 3 * 3600
+
+
+def test_done_and_review_tasks_are_not_watched_for_silence():
+    """A finished task going quiet is not a failure mode -- it finished."""
+    conn = _kanban_db([
+        ("done1", "megamind", "done", 1000.0),
+        ("review1", "megamind", "review", 1000.0),
+    ])
+    pulses = check_mission_silence(conn, now=1000.0 + 999999)
+    assert pulses == []
+
+
+def test_only_the_most_recent_comment_counts_not_the_first():
+    conn = _kanban_db(
+        [("t1", "megamind", "running", 1000.0)],
+        comments=[("t1", 1100.0), ("t1", 1900.0), ("t1", 1500.0)],  # out of order on purpose
+    )
+    pulses = check_mission_silence(conn, now=2000.0, silence_after_seconds=1800.0)
+    assert pulses[0].last_reported_at == 1900.0
+    assert pulses[0].seconds_since_report == 100.0
+    assert pulses[0].silent is False
+
+
+def test_corrupt_started_at_does_not_poison_the_sweep():
+    conn = _kanban_db([
+        ("healthy", "megamind", "running", 1000.0),
+        ("corrupt", "megamind", "running", "not-a-number"),
+    ])
+    pulses = check_mission_silence(conn, now=1000.0 + 1900, silence_after_seconds=1800.0)
+    by_id = {p.task_id: p for p in pulses}
+    assert by_id["healthy"].silent is True
+    assert by_id["corrupt"].silent is False
+    assert by_id["corrupt"].last_reported_at is None
+
+
+def test_corrupt_started_at_does_not_discard_a_perfectly_good_comment_timestamp():
+    """The actual bug found by independent review: converting started_at and
+    last_comment_at in one list comprehension meant ONE corrupt column threw
+    away the OTHER column's perfectly valid value too. Reproduced exactly:
+    a blocked task with corrupt started_at but one real, old comment must
+    still correctly report 5 hours of real silence -- not silently swallow
+    it because an unrelated column also happened to be bad."""
+    conn = _kanban_db(
+        [("t1", "tron", "blocked", "not-a-number")],
+        comments=[("t1", 1000.0)],
+    )
+    five_hours_later = 1000.0 + 5 * 3600
+    pulses = check_mission_silence(conn, now=five_hours_later, silence_after_seconds=1800.0)
+    assert pulses[0].last_reported_at == 1000.0
+    assert pulses[0].seconds_since_report == 5 * 3600
+    assert pulses[0].silent is True
+
+
+def test_multiple_tasks_sorted_worst_first():
+    conn = _kanban_db([
+        ("fresh", "a", "running", 1000.0),
+        ("worst", "b", "blocked", 100.0),
+        ("medium", "c", "running", 500.0),
+    ])
+    pulses = check_mission_silence(conn, now=1000.0, silence_after_seconds=1800.0)
+    assert [p.task_id for p in pulses] == ["worst", "medium", "fresh"]
