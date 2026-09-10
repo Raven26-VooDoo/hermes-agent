@@ -76,13 +76,19 @@ class Tier0Report:
     team_error: Optional[str] = None
 
 
-async def _send_and_readback(transport: Any, home: Any, text: str) -> tuple[Optional[str], Optional[str], Optional[str]]:
+async def _send_and_readback(
+    transport: Any, home: Any, text: str,
+) -> tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
     """Real Slack send, then real independent read-back verification.
 
-    Returns ``(provider_message_id, readback_text, error)`` -- deliberately NOT a bare bool.
-    ``IncidentLedger.record_delivery`` owns the actual confirmed/failed decision (its own exact
-    hash comparison between what was sent and what read back); this function's only job is to
-    produce real evidence, never to decide "confirmed" itself.
+    Returns ``(provider_message_id, resolved_chat_id, readback_text, error)`` -- deliberately NOT
+    a bare bool. ``IncidentLedger.record_delivery`` owns the actual confirmed/failed decision (its
+    own exact hash comparison between what was sent and what read back); this function's only job
+    is to produce real evidence, never to decide "confirmed" itself. ``resolved_chat_id`` (the
+    REAL channel Slack's own response confirms it posted to, not necessarily the one requested --
+    see below) is returned alongside so a caller wiring up two-way interactivity
+    (``agent.medic_interactivity``) can durably record exactly where a human reply would land,
+    without re-deriving this same resolution logic a second time.
 
     Scoped limitation, stated plainly: does not construct Relay-specific metadata
     (``user_id``/``scope_id`` injection for a Relay-fronted transport) the way
@@ -100,7 +106,7 @@ async def _send_and_readback(transport: Any, home: Any, text: str) -> tuple[Opti
         # (quotes, @, newlines, etc.), which would raise INSIDE the ledger write itself. The real
         # exception is still fully logged above for operator diagnosis.
         logger.exception("medic_notify: Slack send failed for Tier 0 alert")
-        return None, None, "send_exception"
+        return None, None, None, "send_exception"
     if not getattr(result, "success", False) or not getattr(result, "message_id", None):
         # A FIXED code, never the adapter's raw error string -- found by independent review: a
         # real SlackApiError's str() routinely contains parens/braces/quotes/newlines that
@@ -109,7 +115,7 @@ async def _send_and_readback(transport: Any, home: Any, text: str) -> tuple[Opti
         # that call happens before the team/ULTRON dispatch, silently skipping it too). The real
         # error is still fully logged here for operator diagnosis.
         logger.warning("medic_notify: Slack send failed for Tier 0 alert: %s", getattr(result, "error", None))
-        return None, None, "send_failed"
+        return None, None, None, "send_failed"
     provider_message_id = str(result.message_id)
     # Read back using the channel Slack's OWN response confirms it posted to, not the channel we
     # originally asked for -- found by independent review: SlackAdapter.send() resolves a bare
@@ -131,7 +137,7 @@ async def _send_and_readback(transport: Any, home: Any, text: str) -> tuple[Opti
     read_back_chat_id = str(resolved_chat_id) if resolved_chat_id else str(home.chat_id)
     read_back_fn = getattr(transport.adapter, "medic_read_back", None)
     if not callable(read_back_fn):
-        return provider_message_id, None, "adapter_has_no_read_back"
+        return provider_message_id, read_back_chat_id, None, "adapter_has_no_read_back"
     try:
         readback_text = await read_back_fn(
             chat_id=read_back_chat_id, message_id=provider_message_id,
@@ -139,8 +145,8 @@ async def _send_and_readback(transport: Any, home: Any, text: str) -> tuple[Opti
         )
     except Exception:
         logger.exception("medic_notify: Slack read-back failed for Tier 0 alert")
-        return provider_message_id, None, "readback_exception"
-    return provider_message_id, readback_text, None
+        return provider_message_id, read_back_chat_id, None, "readback_exception"
+    return provider_message_id, read_back_chat_id, readback_text, None
 
 
 def _dispatch_team_notice(
@@ -174,6 +180,7 @@ def _dispatch_team_notice(
 
 async def send_tier0_alert(
     runner: Any, ledger: IncidentLedger, incident: Incident, *, board: Optional[str] = None,
+    thread_store: Optional[Any] = None,
 ) -> Tier0Report:
     """Fire both mandatory-recipient deliveries for a newly-opened incident's Tier 0 alert.
 
@@ -183,6 +190,14 @@ async def send_tier0_alert(
     restart-complete/startup-online notices in ``gateway/run_notifications.py``). Never raises --
     a failure on either recipient is recorded honestly in the ledger and reflected in the returned
     report, not propagated to crash whatever housekeeping tick or caller invoked this.
+
+    ``thread_store`` (an ``agent.medic_interactivity.IncidentThreadStore``, duck-typed here to
+    avoid a hard import dependency for callers that don't need two-way interactivity, e.g. tests)
+    is optional -- when given and the VooDoo Slack send genuinely succeeds, records which
+    chat/thread it landed in so a later human reply on that exact thread can be found and
+    answered. A missing/failing thread_store never affects Tier 0's own confirmed/failed outcome
+    -- interactivity is a strictly additive, best-effort capability layered on top of the
+    load-bearing alert send, never a precondition for it.
     """
     from gateway.config import Platform
 
@@ -215,10 +230,37 @@ async def send_tier0_alert(
         logger.exception("medic_notify: home-channel discovery failed mid-iteration for Tier 0 alert")
 
     if slack_home is None:
-        provider_message_id, readback_text, voodoo_error = None, None, "no_slack_home_channel_configured"
+        provider_message_id, resolved_chat_id, readback_text, voodoo_error = (
+            None, None, None, "no_slack_home_channel_configured",
+        )
     else:
         home, transport = slack_home
-        provider_message_id, readback_text, voodoo_error = await _send_and_readback(transport, home, text)
+        provider_message_id, resolved_chat_id, readback_text, voodoo_error = await _send_and_readback(
+            transport, home, text,
+        )
+        if provider_message_id and resolved_chat_id and thread_store is not None and not home.thread_id:
+            # Deliberately SKIPPED when home.thread_id is already configured (found by
+            # independent review): /sethome run from inside an existing Slack thread persists
+            # that thread_id so EVERY future home-channel send (restart notices, cron output, and
+            # every MEDIC Tier 0 alert) lands in the SAME shared thread. Recording that shared
+            # thread against this incident would make two-way interactivity unable to tell which
+            # incident a human reply is actually about -- every concurrently-open incident
+            # sharing that thread would see the same reply and each independently dispatch its
+            # own worker against it. Only a top-level send (home.thread_id unset) makes the
+            # alert's OWN message id a thread root unique to this one incident, which is the only
+            # case two-way interactivity can safely attribute a reply to a single incident.
+            try:
+                thread_store.record_thread(
+                    incident.incident_id, chat_id=resolved_chat_id, thread_id=provider_message_id,
+                    scope_id=home.scope_id,
+                )
+            except Exception:
+                # Best-effort, additive only -- see docstring. Never let this affect the Tier 0
+                # delivery outcome computed below.
+                logger.exception(
+                    "medic_notify: recording incident thread for interactivity failed for %s",
+                    incident.incident_id,
+                )
 
     voodoo_delivery = ledger.record_delivery(
         incident.incident_id, recipient="VooDoo Slack", provider_message_id=provider_message_id,

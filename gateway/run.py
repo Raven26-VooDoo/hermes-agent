@@ -4535,6 +4535,18 @@ def _log_medic_tier0_outcome(incident_id: str, fut: Any) -> None:
         )
 
 
+def _log_medic_interactivity_outcome(fut: Any) -> None:
+    """``add_done_callback`` target for the fire-and-forget interactivity poll -- logs any raise
+    at a visible level rather than the DEBUG-only catch ``_housekeeping_chore`` applies to the
+    synchronous scheduling call itself. ``poll_incident_interactivity`` is already exception-safe
+    per-incident internally; a raise reaching here means the poll's own top-level setup (home-
+    channel discovery, ledger read) failed, not any single incident."""
+    try:
+        fut.result()
+    except Exception:
+        logger.error("MEDIC interactivity poll raised", exc_info=True)
+
+
 def _housekeeping_medic_tick(runner: Any, loop) -> None:
     """MEDIC's own housekeeping chore (ECO-2026-000074): detect, then fire a Tier 0 alert on
     anything newly opened. Strictly gated by ``gateway.medic_activation.is_medic_active(runner)``
@@ -4549,10 +4561,13 @@ def _housekeeping_medic_tick(runner: Any, loop) -> None:
         return
 
     from agent.medic_incidents import default_incident_ledger
+    from agent.medic_interactivity import default_incident_thread_store, poll_incident_interactivity
     from agent.medic_notify import send_tier0_alert
     from gateway.medic_watcher import initial_watcher_state, run_watcher_tick
     from hermes_cli.kanban_db_connect import connect_closing
     from hermes_state_registry import acquire, release_or_close
+
+    thread_store = default_incident_thread_store()
 
     state = getattr(runner, "_medic_watcher_state", None)
     if state is None:
@@ -4582,13 +4597,25 @@ def _housekeeping_medic_tick(runner: Any, loop) -> None:
     # timing-out send no longer prevents the REST of this tick's incidents from being scheduled.
     for incident in result.new_incidents:
         fut = safe_schedule_threadsafe(
-            send_tier0_alert(runner, ledger, incident), loop, logger=logger,
+            send_tier0_alert(runner, ledger, incident, thread_store=thread_store), loop, logger=logger,
             log_message="MEDIC Tier 0 alert scheduling error",
         )
         if fut is not None:
             fut.add_done_callback(lambda f, iid=incident.incident_id: _log_medic_tier0_outcome(iid, f))
         else:
             logger.error("MEDIC Tier 0 alert could not be scheduled for incident %s (no event loop)", incident.incident_id)
+
+    # Two-way interactivity -- poll every incident with a known alert thread for new human
+    # replies, independent of whether this tick opened any NEW incidents (a reply can arrive many
+    # ticks after Tier 0 fired). Fire-and-forget, same reasoning as the Tier 0 sends above: a slow
+    # Slack call or worker-answer check must never block the rest of this tick or the housekeeping
+    # thread's other chores.
+    interactivity_fut = safe_schedule_threadsafe(
+        poll_incident_interactivity(runner, ledger, thread_store), loop, logger=logger,
+        log_message="MEDIC interactivity poll scheduling error",
+    )
+    if interactivity_fut is not None:
+        interactivity_fut.add_done_callback(_log_medic_interactivity_outcome)
 
     # Decision 10 ladder -- act on EVERY currently-open incident (not just this tick's
     # new_incidents), since tier progression spans many ticks (Tier 2->3 alone is a 30 minute

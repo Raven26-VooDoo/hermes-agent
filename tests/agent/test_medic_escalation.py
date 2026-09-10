@@ -10,6 +10,7 @@ from agent.medic_escalation import (
     CLAUDE_REVIEW_ASSIGNEE,
     CLAUDE_REVIEW_MODEL,
     CLAUDE_REVIEW_PROVIDER,
+    dispatch_question,
     page_team,
     request_claude_review,
 )
@@ -405,3 +406,94 @@ def test_claude_review_task_gets_a_real_repo_capable_assignee_profile(tmp_path, 
     import os
     home = os.path.expanduser(f"~/.hermes/profiles/{CLAUDE_REVIEW_ASSIGNEE}")
     assert os.path.isdir(home), f"expected a real profile directory at {home}"
+
+
+# ── dispatch_question: agent.medic_interactivity's own dispatch primitive ──
+
+def test_dispatch_question_creates_a_real_claude_task_carrying_the_question(tmp_path, monkeypatch):
+    _real_board(tmp_path, monkeypatch)
+    result = dispatch_question(
+        incident_id="medic-inc-q1", affected_task_id="t_original",
+        question="what's actually stuck here?", reply_ts="1700000000.000100",
+    )
+    assert result.tier == "question-1700000000.000100"
+    assert result.assignee == CLAUDE_REVIEW_ASSIGNEE
+    assert result.created is True
+
+    from hermes_cli import kanban_db_connect as kbc
+    conn = kbc.connect()
+    try:
+        row = conn.execute(
+            "SELECT assignee, body, idempotency_key FROM tasks WHERE id = ?", (result.task_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+    assert row["assignee"] == CLAUDE_REVIEW_ASSIGNEE
+    assert "what's actually stuck here?" in row["body"]
+    assert row["idempotency_key"] == "medic-question-1700000000.000100-medic-inc-q1"
+
+
+def test_dispatch_question_pins_the_same_real_claude_model_and_provider_as_tier3(tmp_path, monkeypatch):
+    _real_board(tmp_path, monkeypatch)
+    result = dispatch_question(
+        incident_id="medic-inc-q2", affected_task_id="t_original",
+        question="status?", reply_ts="1700000001.000100",
+    )
+    from hermes_cli import kanban_db_connect as kbc
+    conn = kbc.connect()
+    try:
+        row = conn.execute(
+            "SELECT model_override, provider_override FROM tasks WHERE id = ?", (result.task_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+    assert row["model_override"] == CLAUDE_REVIEW_MODEL
+    assert row["provider_override"] == CLAUDE_REVIEW_PROVIDER
+
+
+def test_dispatch_question_two_distinct_replies_dispatch_two_distinct_tasks(tmp_path, monkeypatch):
+    """The whole point of keying on reply_ts, not just incident_id: a second,
+    later question about the SAME incident must never silently collapse into
+    the first question's already-existing (and possibly already-answered)
+    task."""
+    _real_board(tmp_path, monkeypatch)
+    first = dispatch_question(
+        incident_id="medic-inc-q3", affected_task_id="t_original",
+        question="first question", reply_ts="1700000002.000100",
+    )
+    second = dispatch_question(
+        incident_id="medic-inc-q3", affected_task_id="t_original",
+        question="second question", reply_ts="1700000003.000200",
+    )
+    assert first.task_id != second.task_id
+
+
+def test_dispatch_question_same_reply_replayed_is_idempotent(tmp_path, monkeypatch):
+    """A housekeeping tick re-observing the exact same reply_ts (e.g. a
+    retry after a partial failure) must not spam a duplicate worker."""
+    _real_board(tmp_path, monkeypatch)
+    first = dispatch_question(
+        incident_id="medic-inc-q4", affected_task_id="t_original",
+        question="same question", reply_ts="1700000004.000100",
+    )
+    second = dispatch_question(
+        incident_id="medic-inc-q4", affected_task_id="t_original",
+        question="same question", reply_ts="1700000004.000100",
+    )
+    assert first.task_id == second.task_id
+    assert second.created is False
+
+
+def test_dispatch_question_never_collides_with_tier2_or_tier3s_own_idempotency_key(tmp_path, monkeypatch):
+    """dispatch_question and request_claude_review/page_team must be able to
+    coexist for the SAME incident_id without one silently returning the
+    other's task."""
+    _real_board(tmp_path, monkeypatch)
+    tier3 = request_claude_review(
+        incident_id="medic-inc-q5", affected_task_id="t_original", briefing="team could not resolve",
+    )
+    question = dispatch_question(
+        incident_id="medic-inc-q5", affected_task_id="t_original",
+        question="separate live question", reply_ts="1700000005.000100",
+    )
+    assert tier3.task_id != question.task_id

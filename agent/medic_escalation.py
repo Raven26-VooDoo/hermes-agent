@@ -215,3 +215,32 @@ def request_claude_review(
         affected_task_id=affected_task_id,
         model_override=CLAUDE_REVIEW_MODEL, provider_override=CLAUDE_REVIEW_PROVIDER, board=board,
     )
+
+
+def dispatch_question(
+    *, incident_id: str, affected_task_id: str, question: str, reply_ts: str, board: Optional[str] = None,
+) -> EscalationResult:
+    """A live human question asked on MEDIC's own incident alert thread
+    (``agent.medic_interactivity``'s two-way interactivity poller) -- dispatches a real, fresh
+    Claude-powered kanban worker to investigate and answer it, reusing the exact same dispatch
+    mechanism as Tier 3.
+
+    Keyed by ``(incident_id, reply_ts)`` rather than incident_id alone, deliberately: Tier 2/3's
+    own idempotency keys (``medic-team-<id>`` / ``medic-claude-<id>``) must stay reserved for the
+    ladder's own single escalation per incident -- a distinct question asked five minutes later
+    must dispatch a NEW worker, not silently return whichever task the ladder itself already
+    created under its own fixed key.
+    """
+    return _dispatch(
+        incident_id=incident_id,
+        title=f"MEDIC — question on incident {incident_id}",
+        briefing=(
+            f"VooDoo asked, on MEDIC's own incident alert thread: {question!r}\n\n"
+            f"Investigate incident {incident_id} (affected task {affected_task_id}) and answer "
+            "this question directly and concisely. Post your answer as a kanban comment on THIS "
+            "task when done -- MEDIC will relay it back to VooDoo on the same Slack thread."
+        ),
+        assignee=CLAUDE_REVIEW_ASSIGNEE, tier=f"question-{reply_ts}",
+        affected_task_id=affected_task_id,
+        model_override=CLAUDE_REVIEW_MODEL, provider_override=CLAUDE_REVIEW_PROVIDER, board=board,
+    )

@@ -390,3 +390,111 @@ async def test_send_tier0_alert_survives_home_channel_discovery_raising_mid_iter
     assert report.voodoo_confirmed is False
     assert report.voodoo_error == "no_slack_home_channel_configured"
     assert report.team_confirmed is True  # team/ULTRON dispatch still ran
+
+
+# ── send_tier0_alert: recording the incident thread for two-way interactivity ──
+
+@pytest.mark.asyncio
+async def test_records_the_incident_thread_on_a_successful_top_level_send(tmp_path, monkeypatch):
+    """No pre-configured home.thread_id -- the alert itself posts top-level, so its OWN message
+    id becomes the thread root a later human reply would carry as thread_ts."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "kanban.db"))
+    from hermes_cli import kanban_db as kb
+    kb.init_db()
+    from agent.medic_interactivity import IncidentThreadStore
+
+    ledger, incident = _incident(tmp_path)
+    text = tier0_alert_text(incident)
+    adapter = _FakeAdapter(read_back_text=text, raw_response_channel="C1")
+    runner = _FakeRunner([_slack_channel(adapter, scope_id="T1")])
+    store = IncidentThreadStore(tmp_path / "incident-threads.jsonl")
+
+    await send_tier0_alert(runner, ledger, incident, thread_store=store)
+
+    thread = store.get(incident.incident_id)
+    assert thread is not None
+    assert thread.chat_id == "C1"
+    assert thread.thread_id == "1000.001"  # the alert's own message id
+    assert thread.scope_id == "T1"
+
+
+@pytest.mark.asyncio
+async def test_no_thread_recorded_when_the_home_channel_already_has_a_configured_thread(tmp_path, monkeypatch):
+    """Found by independent review: a message posted INTO an already-configured home.thread_id
+    (e.g. /sethome run from inside an existing Slack thread) shares that SAME thread across every
+    future home-channel send, including every other incident's own Tier 0 alert -- recording it
+    here would make two-way interactivity unable to tell which incident a reply is actually
+    about, so this incident is deliberately left unrecorded (Tier 0 delivery itself is entirely
+    unaffected -- see the next assertion)."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "kanban.db"))
+    from hermes_cli import kanban_db as kb
+    kb.init_db()
+    from agent.medic_interactivity import IncidentThreadStore
+
+    ledger, incident = _incident(tmp_path)
+    text = tier0_alert_text(incident)
+    adapter = _FakeAdapter(read_back_text=text, raw_response_channel="C1")
+    runner = _FakeRunner([_slack_channel(adapter, thread_id="50.00", scope_id="T1")])
+    store = IncidentThreadStore(tmp_path / "incident-threads.jsonl")
+
+    report = await send_tier0_alert(runner, ledger, incident, thread_store=store)
+
+    assert report.voodoo_confirmed is True  # unaffected
+    assert store.get(incident.incident_id) is None
+
+
+@pytest.mark.asyncio
+async def test_no_thread_recorded_when_the_slack_send_itself_fails(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "kanban.db"))
+    from hermes_cli import kanban_db as kb
+    kb.init_db()
+    from agent.medic_interactivity import IncidentThreadStore
+
+    ledger, incident = _incident(tmp_path)
+    adapter = _FakeAdapter(send_succeeds=False)
+    runner = _FakeRunner([_slack_channel(adapter)])
+    store = IncidentThreadStore(tmp_path / "incident-threads.jsonl")
+
+    await send_tier0_alert(runner, ledger, incident, thread_store=store)
+
+    assert store.get(incident.incident_id) is None
+
+
+@pytest.mark.asyncio
+async def test_a_thread_store_failure_never_affects_the_tier0_delivery_outcome(tmp_path, monkeypatch):
+    """Interactivity is strictly additive, best-effort -- a broken thread_store must never
+    regress the load-bearing VooDoo alert send itself."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "kanban.db"))
+    from hermes_cli import kanban_db as kb
+    kb.init_db()
+
+    ledger, incident = _incident(tmp_path)
+    text = tier0_alert_text(incident)
+    adapter = _FakeAdapter(read_back_text=text, raw_response_channel="C1")
+    runner = _FakeRunner([_slack_channel(adapter, scope_id="T1")])
+
+    class _BoomStore:
+        def record_thread(self, *a, **k):
+            raise RuntimeError("store blew up")
+
+    report = await send_tier0_alert(runner, ledger, incident, thread_store=_BoomStore())  # must not raise
+
+    assert report.voodoo_confirmed is True
+
+
+@pytest.mark.asyncio
+async def test_no_thread_store_given_is_a_complete_no_op_for_interactivity(tmp_path, monkeypatch):
+    """The default (thread_store=None) call path -- every pre-existing caller/test of this
+    function -- must behave exactly as before this feature was added."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "kanban.db"))
+    from hermes_cli import kanban_db as kb
+    kb.init_db()
+
+    ledger, incident = _incident(tmp_path)
+    text = tier0_alert_text(incident)
+    adapter = _FakeAdapter(read_back_text=text, raw_response_channel="C1")
+    runner = _FakeRunner([_slack_channel(adapter, scope_id="T1")])
+
+    report = await send_tier0_alert(runner, ledger, incident)  # thread_store omitted, must not raise
+
+    assert report.voodoo_confirmed is True

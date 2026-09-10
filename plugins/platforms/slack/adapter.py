@@ -2125,6 +2125,64 @@ class SlackAdapter(BasePlatformAdapter):
             logger.warning("[Slack] MEDIC provider read-back failed for channel %s", chat_id, exc_info=True)
             return None
 
+    async def medic_list_thread_replies(
+        self,
+        *,
+        chat_id: str,
+        thread_id: str,
+        after_ts: Optional[str] = None,
+        team_id: Optional[str] = None,
+    ) -> List[Dict[str, str]]:
+        """Real thread replies strictly after ``after_ts`` (exclusive), excluding the thread's own
+        parent/root message and anything posted by this bot itself. MEDIC's own two-way
+        interactivity poller (``agent.medic_interactivity``) uses this to find genuine new human
+        replies on an incident's alert thread. Returns
+        ``[{"ts": str, "user": str, "text": str}, ...]`` oldest-first. Never raises -- ``[]`` on
+        any failure or ambiguity, matching ``medic_read_back``'s own fail-closed discipline.
+        """
+        if not chat_id or not thread_id:
+            return []
+        try:
+            client = self._get_client(chat_id, team_id=team_id)
+            kwargs = {"channel": chat_id, "ts": thread_id, "limit": 200}
+            if after_ts:
+                # Slack's own `oldest` boundary is inclusive -- the strict "after" filter below is
+                # what actually enforces exclusivity, this is just a fetch-size optimization.
+                kwargs["oldest"] = after_ts
+            response = await client.conversations_replies(**kwargs)
+            payload = _slack_response_payload(response)
+            messages = payload.get("messages")
+            if not isinstance(messages, list):
+                return []
+            if payload.get("has_more") or len(messages) >= 200:
+                # No pagination here (a genuinely reachable gap, flagged rather than silently
+                # accepted): under this poller's own 60s cadence with human-paced replies this
+                # page is never exhausted in practice, but a thread that somehow accumulates 200+
+                # messages between two polls would silently lose whichever replies fell off this
+                # single page. Logged so it's at least diagnosable if it ever actually happens,
+                # not chased further here -- real pagination is separable future work.
+                logger.warning(
+                    "[Slack] MEDIC thread-reply poll for channel %s thread %s hit the single-page "
+                    "cap (%d messages) -- some replies may not have been returned", chat_id, thread_id, len(messages),
+                )
+            bot_uid = self._team_bot_user_ids.get(team_id, self._bot_user_id) if team_id else self._bot_user_id
+            out: List[Dict[str, str]] = []
+            for item in messages:
+                if not isinstance(item, dict):
+                    continue
+                ts = str(item.get("ts") or "")
+                if not ts or ts == str(thread_id):
+                    continue  # the thread's own parent/root message, not a reply
+                if after_ts and ts <= str(after_ts):
+                    continue  # enforce strict-after ourselves regardless of the API's own semantics
+                if item.get("bot_id") or (bot_uid and str(item.get("user") or "") == bot_uid):
+                    continue  # MEDIC's own relayed answers must never be treated as a new question
+                out.append({"ts": ts, "user": str(item.get("user") or ""), "text": item.get("text") or ""})
+            return out
+        except Exception:
+            logger.warning("[Slack] MEDIC thread-reply poll failed for channel %s", chat_id, exc_info=True)
+            return []
+
     async def _post_chunks(
         self, chat_id: str, team_id: str, content: str, formatted: str, thread_ts: Optional[str]
     ) -> Any:
