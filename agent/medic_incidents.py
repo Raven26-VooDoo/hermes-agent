@@ -194,10 +194,24 @@ def observations_from_snapshot(
         return _decode_required(str(raw))
     guardrail = event_by_kind.get("tool_guardrail_halt")
     if getattr(snapshot, "tool_guardrail_block", False):
-        site = str((guardrail or {}).get("site") or "decision-consumption")
+        # Built from the fields agent.medic_signals.record_tool_guardrail_halt actually writes
+        # (tool_name/code) -- not "site"/"event_id", which that recorder has never produced.
+        # Reading fields the writer doesn't emit isn't just dead code: every guardrail halt then
+        # fell back to the same generic evidence_id regardless of which tool or failure class
+        # triggered it, so a second, genuinely different halt on the same session silently
+        # collapsed into whatever guardrail incident was already open instead of being its own
+        # observation (found by independent review). tool_name+code is the real dimension two
+        # distinct guardrail triggers differ on, so it's what makes them distinct incidents here.
+        tool_name = str((guardrail or {}).get("tool_name") or "")
+        code = str((guardrail or {}).get("code") or "")
+        if tool_name or code:
+            evidence_id = f"{session_id}:guardrail:{tool_name or 'unknown-tool'}:{code or 'unknown-code'}"
+            provenance = f"agent.tool_guardrails:{tool_name or 'decision-consumption'}"
+        else:
+            evidence_id = f"{session_id}:guardrail"
+            provenance = "agent.tool_guardrails:decision-consumption"
         observations.append(TriggerObservation(
-            "tool_guardrail", f"agent.tool_guardrails:{site}",
-            str((guardrail or {}).get("event_id") or f"{session_id}:guardrail"),
+            "tool_guardrail", provenance, evidence_id,
             "report-only:no-process-action", source_observed_at=source_time(guardrail),
         ))
     if getattr(snapshot, "child_stale", False):

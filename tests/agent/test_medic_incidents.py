@@ -241,17 +241,58 @@ def test_snapshot_triggers_have_authoritative_provenance_and_separate_keys():
         child_stale=True,
         tool_guardrail_block=True,
     )
+    # Real shape from agent.medic_signals.record_tool_guardrail_halt -- not
+    # "event_id"/"site", which that recorder has never written (found by
+    # independent review; see the fix note on the guardrail branch below).
     events = [
-        {"kind": "tool_guardrail_halt", "event_id": "guard-1", "site": "consume"},
+        {"kind": "tool_guardrail_halt", "action": "block", "code": "identical_call", "tool_name": "web_search"},
     ]
 
     triggers = observations_from_snapshot("sess-1", snapshot, events)
 
     assert {item.kind for item in triggers} == {"stale_child", "tool_guardrail"}
     by_kind = {item.kind: item for item in triggers}
-    assert by_kind["tool_guardrail"].evidence_id == "guard-1"
+    assert by_kind["tool_guardrail"].evidence_id == "sess-1:guardrail:web_search:identical_call"
+    assert by_kind["tool_guardrail"].provenance == "agent.tool_guardrails:web_search"
     assert by_kind["stale_child"].requires_confirmation is True
     assert by_kind["stale_child"].treatment_authority == "report-only:no-process-action"
+
+
+def test_distinct_guardrail_triggers_on_the_same_session_get_distinct_evidence_ids():
+    """The actual bug found by independent review: two DIFFERENT guardrail
+    halts (different tool, different failure code) on the same session must
+    not collapse into the same evidence_id -- that would make
+    IncidentLedger.observe() treat a second, unrelated block as the same
+    open incident as the first, silently absorbing it instead of surfacing
+    a distinct observation."""
+    snapshot = SimpleNamespace(
+        process_alive=True, heartbeat_ok=True, missed_heartbeat_cycles=0,
+        child_stale=False, tool_guardrail_block=True,
+    )
+    first = observations_from_snapshot(
+        "sess-1", snapshot,
+        [{"kind": "tool_guardrail_halt", "action": "block", "code": "identical_call", "tool_name": "web_search"}],
+    )
+    second = observations_from_snapshot(
+        "sess-1", snapshot,
+        [{"kind": "tool_guardrail_halt", "action": "halt", "code": "rate_limited", "tool_name": "shell_exec"}],
+    )
+    first_guardrail = next(o for o in first if o.kind == "tool_guardrail")
+    second_guardrail = next(o for o in second if o.kind == "tool_guardrail")
+    assert first_guardrail.evidence_id != second_guardrail.evidence_id
+
+
+def test_guardrail_trigger_without_a_matching_event_falls_back_to_generic_evidence_id():
+    """No event data available (defensive path) -- still produces a valid,
+    if generic, observation rather than crashing or fabricating fields."""
+    snapshot = SimpleNamespace(
+        process_alive=True, heartbeat_ok=True, missed_heartbeat_cycles=0,
+        child_stale=False, tool_guardrail_block=True,
+    )
+    triggers = observations_from_snapshot("sess-1", snapshot, [])
+    guardrail = next(o for o in triggers if o.kind == "tool_guardrail")
+    assert guardrail.evidence_id == "sess-1:guardrail"
+    assert guardrail.provenance == "agent.tool_guardrails:decision-consumption"
 
 
 def test_snapshot_never_reports_dropped_trigger_kinds_even_if_flags_are_set():

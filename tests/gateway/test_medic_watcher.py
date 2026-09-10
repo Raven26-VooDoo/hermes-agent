@@ -108,6 +108,30 @@ def test_corrupt_last_activity_at_does_not_poison_the_whole_sweep():
     assert by_id["corrupt"].seconds_since_activity is None
 
 
+def test_typeerror_row_does_not_poison_the_sweep_either():
+    """Found by second-pass independent review: the existing corrupt-row
+    test only exercised the ValueError case (a non-numeric string).
+    float() raises a *different* exception class, TypeError, for a
+    non-string, non-numeric value (e.g. a list/dict) -- confirmed real
+    sqlite3 parameter binding actually rejects such values outright with
+    ProgrammingError, so this can't be reproduced through a real DB write;
+    a minimal stub standing in for the session_db exercises the same
+    float(last_activity_at) code path directly instead."""
+    class _FakeCursor:
+        def fetchall(self_inner):
+            return [("healthy", 990.0), ("typeerror-row", [1, 2, 3])]
+
+    class _FakeSessionDB:
+        def execute(self_inner, _sql):
+            return _FakeCursor()
+
+    pulses = check_top_level_heartbeats(_FakeSessionDB(), now=1000.0)
+    by_id = {p.session_id: p for p in pulses}
+    assert by_id["healthy"].seconds_since_activity == 10.0
+    assert by_id["typeerror-row"].stale is False
+    assert by_id["typeerror-row"].last_activity_at is None
+
+
 def test_multiple_sessions_sorted_worst_first():
     conn = _db([
         ("fresh", None, None, 990.0),
