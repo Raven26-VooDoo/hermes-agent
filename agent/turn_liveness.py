@@ -197,6 +197,14 @@ class TurnLivenessWatchdog:
             getattr(self._agent, "session_id", None) or self._session_id,
             snapshot.idle_seconds,
         )
+        try:
+            from agent.medic_signals import record_turn_liveness_abort
+            record_turn_liveness_abort(
+                getattr(self._agent, "session_id", None) or self._session_id,
+                idle_seconds=snapshot.idle_seconds,
+            )
+        except Exception:
+            pass  # Recording must never affect the real abort/lease-release outcome above.
         self._emit_warning(
             "⚠️ Turn aborted by the liveness watchdog "
             f"({int(snapshot.idle_seconds)}s without activity); "

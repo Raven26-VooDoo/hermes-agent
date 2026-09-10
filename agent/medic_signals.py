@@ -6,11 +6,22 @@ anything, and a recording failure (disk full, permissions, corrupt file)
 must never affect the real guardrail decision it observes. Callers wrap
 nothing; this module wraps itself.
 
-One producer, writing to ``events.jsonl``: ``record_tool_guardrail_halt``,
-called from the single real choke point where every ``should_halt`` decision
-already lands (``run_agent.py:_set_tool_guardrail_halt``), not from any of
-the sites in ``agent/tool_guardrails.py`` that construct a decision.
-Guardrail decision logic itself is untouched.
+Two producers, writing to ``events.jsonl``:
+  - ``record_tool_guardrail_halt``, called from the single real choke point
+    where every ``should_halt`` decision already lands
+    (``run_agent.py:_set_tool_guardrail_halt``), not from any of the sites
+    in ``agent/tool_guardrails.py`` that construct a decision. Guardrail
+    decision logic itself is untouched.
+  - ``record_turn_liveness_abort``, called from
+    ``agent/turn_liveness.py:TurnLivenessWatchdog._surface_committed_abort``
+    -- the DEFINITIVE settlement point (abort committed, lease deactivated),
+    never the earlier ``_surface_stall`` pre-commit observation, which can
+    still be vetoed if the turn resumes before the abort actually commits.
+    This mechanism already exists and already recovers on its own (force-
+    interrupts the turn, releases the lease); the recorder adds nothing to
+    that recovery -- it only makes sure a real stall-and-recovery event
+    becomes a durable, reportable signal instead of only a log line and a
+    UI warning in whatever session window happened to be open at the time.
 
 Scope note (rebuild decision, not an oversight): the prior candidate also had
 an ``ECOGovernanceBlocked`` producer. That module fell out of `main` during
@@ -70,6 +81,25 @@ def record_tool_guardrail_halt(
             "code": code,
             "tool_name": tool_name,
             "count": count,
+        })
+    except Exception:
+        pass
+
+
+def record_turn_liveness_abort(session_id: str, *, idle_seconds: float) -> None:
+    """Record a committed turn-liveness abort at its single definitive settlement point.
+
+    Same "whole body wrapped, never affect the real decision" discipline as
+    ``record_tool_guardrail_halt`` -- by the time this is called the real abort has already
+    committed and the lease already deactivated; this recorder can never fail in a way that
+    changes that outcome, only in a way that loses the record of it having happened.
+    """
+    try:
+        _append_jsonl(_events_path(), {
+            "ts": time.time(),
+            "kind": "turn_liveness_abort",
+            "session_id": session_id or "",
+            "idle_seconds": idle_seconds,
         })
     except Exception:
         pass

@@ -11,7 +11,9 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 
-from agent.medic_signals import _events_path, read_events_since, record_tool_guardrail_halt
+from agent.medic_signals import (
+    _events_path, read_events_since, record_tool_guardrail_halt, record_turn_liveness_abort,
+)
 from agent.tool_guardrails import ToolCallGuardrailController, ToolGuardrailDecision
 from run_agent import AIAgent
 
@@ -123,3 +125,71 @@ def test_medic_recording_failure_does_not_break_the_real_halt_decision(tmp_path,
     decision = ToolGuardrailDecision(action="block", code="x", tool_name="y", count=1)
     AIAgent._set_tool_guardrail_halt(agent, decision)  # must not raise
     assert agent._tool_guardrail_halt_decision is decision
+
+
+def test_record_turn_liveness_abort_round_trips(tmp_path, monkeypatch):
+    monkeypatch.setattr("agent.medic_signals.get_hermes_home", lambda: tmp_path)
+    record_turn_liveness_abort("sess-1", idle_seconds=650.5)
+    events = read_events_since(0.0)
+    assert len(events) == 1
+    assert events[0]["kind"] == "turn_liveness_abort"
+    assert events[0]["session_id"] == "sess-1"
+    assert events[0]["idle_seconds"] == 650.5
+
+
+def test_turn_liveness_abort_recording_failure_never_raises(monkeypatch):
+    monkeypatch.setattr("agent.medic_signals.get_hermes_home", lambda: (_ for _ in ()).throw(OSError("disk full")))
+    record_turn_liveness_abort("s1", idle_seconds=1.0)  # must not raise
+
+
+def test_real_watchdog_committed_abort_records_exactly_at_definitive_settlement(tmp_path, monkeypatch):
+    """The real hook, at the real call site -- not a reimplementation of its
+    trigger condition. Must fire from _surface_committed_abort (the
+    DEFINITIVE settlement, after commit_abort succeeded and the turn is
+    deactivated), never from _surface_stall (the earlier, still-vetoable
+    pre-commit observation)."""
+    monkeypatch.setattr("agent.medic_signals.get_hermes_home", lambda: tmp_path)
+    from agent.turn_liveness import ActivitySnapshot, TurnLivenessWatchdog
+
+    agent = SimpleNamespace(session_id="sess-watchdog", _last_activity_desc="stuck on tool_executor")
+    watchdog = TurnLivenessWatchdog(
+        agent, session_id="sess-watchdog", timeout_s=600.0, poll_s=15.0,
+        stop_event=None, activity_lock=None,
+        is_turn_active=lambda: True, commit_abort=lambda *a: True, deactivate_turn=lambda: None,
+    )
+    snapshot = ActivitySnapshot(generation=1, activity_ts=1000.0, idle_seconds=650.0)
+
+    # Pre-commit surface must NOT record anything -- it can still be vetoed.
+    watchdog._surface_stall(snapshot)
+    assert read_events_since(0.0) == []
+
+    # Definitive settlement -- must record exactly once.
+    watchdog._surface_committed_abort(snapshot)
+    events = read_events_since(0.0)
+    assert len(events) == 1
+    assert events[0]["session_id"] == "sess-watchdog"
+    assert events[0]["idle_seconds"] == 650.0
+
+
+def test_watchdog_recording_failure_does_not_break_the_real_committed_abort(monkeypatch, caplog):
+    """Even if MEDIC's own recording explodes, the real, already-committed
+    abort/lease-release outcome (and the operator-facing warning) must
+    still go out."""
+    def _boom(*a, **k):
+        raise RuntimeError("medic recorder is broken")
+    monkeypatch.setattr("agent.medic_signals.record_turn_liveness_abort", _boom)
+    from agent.turn_liveness import ActivitySnapshot, TurnLivenessWatchdog
+
+    warnings_emitted = []
+    agent = SimpleNamespace(
+        session_id="sess-1", _last_activity_desc="x",
+        _emit_warning=lambda text: warnings_emitted.append(text),
+    )
+    watchdog = TurnLivenessWatchdog(
+        agent, session_id="sess-1", timeout_s=600.0, poll_s=15.0,
+        stop_event=None, activity_lock=None,
+        is_turn_active=lambda: True, commit_abort=lambda *a: True, deactivate_turn=lambda: None,
+    )
+    snapshot = ActivitySnapshot(generation=1, activity_ts=1000.0, idle_seconds=650.0)
+    watchdog._surface_committed_abort(snapshot)  # must not raise
+    assert any("aborted by the liveness watchdog" in w for w in warnings_emitted)
