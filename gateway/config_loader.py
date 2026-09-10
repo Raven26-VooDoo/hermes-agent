@@ -78,6 +78,9 @@ _TOPLEVEL_BRIDGE: tuple = (
     *_presence("max_concurrent_sessions"),
     ("systemd_watchdog_seconds", "systemd_watchdog_seconds", "nested", None, None),
     ("streaming", "streaming", "dict", None, None),
+    # MEDIC's own default-off activation config (gateway.medic_activation.is_medic_active) --
+    # contains no credentials, only enabled/profile_root/profile_manifest_sha256.
+    ("medic", "medic", "dict", None, None),
     *_presence(
         "reset_triggers", "always_log_local", "write_sessions_json", "loop_watchdog",
         "loop_watchdog_probe_interval_s", "loop_watchdog_probe_timeout_s", "loop_watchdog_max_strikes",

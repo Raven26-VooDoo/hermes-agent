@@ -151,3 +151,49 @@ def test_compute_manifest_hash_none_when_a_manifest_file_is_unreadable(tmp_path)
         assert compute_manifest_hash(root) is None  # must not raise
     finally:
         soul_path.chmod(0o644)  # restore so tmp_path cleanup can remove it
+
+
+# ── real config.yaml -> GatewayConfig.medic -> is_medic_active, end to end ──
+
+def test_medic_config_section_loads_from_a_real_config_yaml(tmp_path, monkeypatch):
+    """gateway/config_loader.py's _TOPLEVEL_BRIDGE is an explicit allowlist --
+    a top-level config.yaml key is silently dropped unless bridged here, the
+    same real gap #66630 (regression test elsewhere in this suite) already
+    documents for other sections. Confirms "medic:" is actually wired
+    end-to-end through the real load_gateway_config(), not just accepted by
+    GatewayConfig.from_dict() in isolation."""
+    from gateway.config import load_gateway_config
+
+    root = _real_profile(tmp_path)
+    pinned = compute_manifest_hash(root)
+    hermes_home = tmp_path / ".hermes"
+    hermes_home.mkdir()
+    (hermes_home / "config.yaml").write_text(
+        "medic:\n"
+        "  enabled: true\n"
+        f"  profile_root: {root}\n"
+        f"  profile_manifest_sha256: {pinned}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+
+    config = load_gateway_config()
+
+    assert config.medic == {
+        "enabled": True, "profile_root": str(root), "profile_manifest_sha256": pinned,
+    }
+    runner = SimpleNamespace(config=config)
+    assert is_medic_active(runner) is True  # the real, full end-to-end gate
+
+
+def test_medic_config_defaults_to_empty_and_stays_inactive_with_no_config_yaml(tmp_path, monkeypatch):
+    from gateway.config import load_gateway_config
+
+    hermes_home = tmp_path / ".hermes"
+    hermes_home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+
+    config = load_gateway_config()
+
+    assert config.medic == {}
+    assert is_medic_active(SimpleNamespace(config=config)) is False

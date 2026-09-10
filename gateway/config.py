@@ -540,6 +540,11 @@ _TOPLEVEL_BOOL_DEFAULTS = {
 class GatewayConfig:
     """Main gateway configuration: platform connections, session policies, delivery settings."""
     platforms: Dict[Platform, PlatformConfig] = field(default_factory=dict)
+    # MEDIC's own activation config (gateway/medic_activation.py::is_medic_active). Default-off:
+    # {} means "enabled" is absent, which is never True, so the gate always fails closed. Real
+    # keys: enabled (bool), profile_root (str), profile_manifest_sha256 (str, pinned by an
+    # operator after reviewing the MEDIC profile's own SOUL.md/workspace/AGENTS.md content).
+    medic: Dict[str, Any] = field(default_factory=dict)
     default_reset_policy: SessionResetPolicy = field(default_factory=SessionResetPolicy)
     reset_by_type: Dict[str, SessionResetPolicy] = field(default_factory=dict)
     reset_by_platform: Dict[Platform, SessionResetPolicy] = field(default_factory=dict)
@@ -739,6 +744,7 @@ class GatewayConfig:
 
         return cls(
             platforms=by_platform("platforms", PlatformConfig.from_dict, dicts_only=True),
+            medic=_coerce_dict(data.get("medic", {})),
             default_reset_policy=SessionResetPolicy.from_dict(data["default_reset_policy"])
             if "default_reset_policy" in data
             else SessionResetPolicy(),

@@ -4482,6 +4482,115 @@ def _housekeeping_memory_trim() -> None:
     trim_memory(reason="messaging gateway housekeeping")
 
 
+class _SessionDBReadProxy:
+    """Adapts a real ``SessionDB`` to the DB-API-ish ``.execute(sql, params).fetchall()`` shape
+    ``gateway.medic_watcher.check_top_level_heartbeats`` expects -- via ``SessionDB._read_all``
+    (one bounded, complete read that never holds a connection or lock open beyond that single
+    query), NOT ``SessionDB._read_ctx`` (found by independent review: ``_read_ctx``'s own
+    fallback path -- reachable on a non-WAL DB, a read-pool ceiling, or for a full 60s after any
+    read-connection open error, precisely this chore's own cadence -- yields the WRITER connection
+    under ``SessionDB``'s own write lock; holding that open across an entire tick's kanban I/O and
+    ledger fsync would stall every other state.db writer in the process, including the very
+    ``touch_session_activity`` heartbeat write this chore exists to observe)."""
+
+    def __init__(self, session_db: Any) -> None:
+        self._session_db = session_db
+
+    def execute(self, sql: str, params: tuple = ()) -> "_FetchedRows":
+        return _FetchedRows(self._session_db._read_all(sql, params))
+
+
+class _FetchedRows:
+    def __init__(self, rows: list) -> None:
+        self._rows = rows
+
+    def fetchall(self) -> list:
+        return self._rows
+
+
+def _log_medic_tier0_outcome(incident_id: str, fut: Any) -> None:
+    """``add_done_callback`` target -- runs on whichever thread completes the future, logs at a
+    visible level (never DEBUG-only, unlike ``_housekeeping_chore``'s own catch-all) so a failed
+    or unconfirmed Tier 0 alert is never silently invisible. Known, stated gap: this does not
+    automatically retry -- the incident is already durably marked "opened" in the ledger by the
+    time this runs, so it will not reappear in a future tick's ``new_incidents``. A real retry
+    mechanism (re-attempting any still-undistributed incident, not just newly-opened ones, without
+    spamming a duplicate Slack message for a recipient that already confirmed) is real, separable
+    future work, not silently assumed solved here.
+    """
+    try:
+        report = fut.result()
+    except Exception:
+        logger.error("MEDIC Tier 0 alert raised for incident %s", incident_id, exc_info=True)
+        return
+    if not report.voodoo_confirmed:
+        logger.error(
+            "MEDIC Tier 0 alert to VooDoo NOT confirmed for incident %s (error=%s) -- no automatic "
+            "retry; check the incident ledger directly.", incident_id, report.voodoo_error,
+        )
+    if not report.team_confirmed:
+        logger.warning(
+            "MEDIC Tier 0 team/ULTRON notice NOT confirmed for incident %s (error=%s)",
+            incident_id, report.team_error,
+        )
+
+
+def _housekeeping_medic_tick(runner: Any, loop) -> None:
+    """MEDIC's own housekeeping chore (ECO-2026-000074): detect, then fire a Tier 0 alert on
+    anything newly opened. Strictly gated by ``gateway.medic_activation.is_medic_active(runner)``
+    -- a no-op (one cheap config/hash check) unless MEDIC has been explicitly activated per
+    Decision 6. No try/except of its own: like every other chore in this list, a failure here is
+    caught and logged by ``_housekeeping_chore``'s own wrapper; ``run_watcher_tick``/
+    ``send_tier0_alert`` are themselves already exception-safe by design (verified via multiple
+    independent review rounds), so this is genuinely defense-in-depth, not a load-bearing guard.
+    """
+    from gateway.medic_activation import is_medic_active
+    if not is_medic_active(runner):
+        return
+
+    from agent.medic_incidents import default_incident_ledger
+    from agent.medic_notify import send_tier0_alert
+    from gateway.medic_watcher import initial_watcher_state, run_watcher_tick
+    from hermes_cli.kanban_db_connect import connect_closing
+    from hermes_state_registry import acquire, release_or_close
+
+    state = getattr(runner, "_medic_watcher_state", None)
+    if state is None:
+        # A gateway restart has no persisted cursor -- seed with the real current time, not 0.0
+        # (agent.medic_incidents' own documented reasoning: a bare-zero seed would replay
+        # medic/events.jsonl's entire history on every restart, re-opening long-resolved
+        # incidents as new).
+        state = initial_watcher_state(now=time.time())
+
+    ledger = default_incident_ledger()
+    session_db = acquire()
+    try:
+        with connect_closing() as kanban_conn:
+            result = run_watcher_tick(
+                session_db=_SessionDBReadProxy(session_db), kanban_conn=kanban_conn,
+                ledger=ledger, state=state,
+            )
+    finally:
+        release_or_close(session_db)
+
+    runner._medic_watcher_state = result.state
+    # Fire-and-forget, not a blocking .result(timeout=...) -- found by independent review: blocking
+    # the housekeeping thread for up to 30s PER incident, serially, both delays every OTHER chore
+    # sharing this thread and can exceed the gateway's own shutdown-drain budget
+    # (_HOUSEKEEPING_SHUTDOWN_DRAIN_TIMEOUT) if more than one incident opens in the same tick. Each
+    # incident is scheduled independently regardless of how long an earlier one takes -- a slow or
+    # timing-out send no longer prevents the REST of this tick's incidents from being scheduled.
+    for incident in result.new_incidents:
+        fut = safe_schedule_threadsafe(
+            send_tier0_alert(runner, ledger, incident), loop, logger=logger,
+            log_message="MEDIC Tier 0 alert scheduling error",
+        )
+        if fut is not None:
+            fut.add_done_callback(lambda f, iid=incident.incident_id: _log_medic_tier0_outcome(iid, f))
+        else:
+            logger.error("MEDIC Tier 0 alert could not be scheduled for incident %s (no event loop)", incident.incident_id)
+
+
 def _drain_restart_safe_cron_deliveries(adapters, loop, runner=None) -> None:
     """Drain each profile's worker queue through its matching live adapters. A credential-less satellite
     profile (empty adapter map) drains through the primary's adapters routed by its own profile routes."""
@@ -4532,6 +4641,12 @@ def _start_gateway_housekeeping(
         (60, "Auto-archive tick", _housekeeping_auto_archive),
         (1, "Deferred FTS retry tick", _housekeeping_deferred_fts_retry),
         (1, "gateway housekeeping memory trim", _housekeeping_memory_trim)]
+    if runner is not None:
+        # MEDIC (ECO-2026-000074): is_medic_active(runner) is checked INSIDE the chore itself,
+        # not here -- registering it unconditionally (like every other chore in this list) keeps
+        # the housekeeping-loop wiring itself free of any MEDIC-specific branching; the real
+        # default-off gate is the activation check, per Decision 6.
+        chores.append((1, "MEDIC watcher tick", lambda: _housekeeping_medic_tick(runner, loop)))
 
     logger.info("Gateway housekeeping started (interval=%ds)", interval)
     tick_count = 0
