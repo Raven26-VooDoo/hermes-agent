@@ -779,6 +779,16 @@ class IncidentLedger:
             incidents, _ = self._states()
             return [item for item in incidents.values() if item.state != "resolved"]
 
+    def all(self) -> list[Incident]:
+        """Every incident this ledger has ever recorded, regardless of state -- for historical
+        analysis (``agent.medic_audit_report``), where a RESOLVED incident's own history matters
+        just as much as a still-open one. ``active()`` deliberately excludes resolved incidents
+        for its own real purpose (only currently-open work needs the ladder/interactivity's live
+        attention); this is the distinct, equally real "everything, ever" read path."""
+        with self._locked():
+            incidents, _ = self._states()
+            return list(incidents.values())
+
     def resolve_absent(
         self, session_id: str, active_trigger_kinds: set[str], *, observed_at: datetime
     ) -> list[Incident]:

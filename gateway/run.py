@@ -4652,6 +4652,18 @@ def _housekeeping_medic_tick(runner: Any, loop) -> None:
     # is deliberately None -- see agent.medic_ladder's own module docstring "explicit, stated gap":
     # stale_child detection (Milestone 3) isn't wired yet, so Tier 1 has no real trigger source
     # live today regardless of this parameter.
+    #
+    # Runs BEFORE the resolution check below -- found by independent adversarial review of
+    # agent.medic_audit_report.py: the original order (resolution first) let a genuinely active
+    # worker that recovers QUICKLY (a fresh comment already present by the time this same tick
+    # runs) get resolved before the ladder ever recorded a single tier-progress row for it --
+    # ledger.active() no longer returns it once resolved, so the ladder loop below would never
+    # see it, ever. Reproduced live: this silently misclassified MEDIC's own BEST-case outcomes
+    # (fast, real recoveries) as "blocked_attention_only" noise in the audit report -- the exact
+    # inverted number the team relies on to judge whether MEDIC is trustworthy. Ladder-first closes
+    # this completely: every incident gets its real active-worker classification recorded (even if
+    # that's just tier1_skipped) BEFORE resolution can ever remove it from ledger.active(), on
+    # every tick, including the very tick an incident is both opened and recovers.
     from agent.medic_ladder import advance_ladder
     from agent.medic_tier_progress import default_tier_progress_store
 
@@ -4666,6 +4678,24 @@ def _housekeeping_medic_tick(runner: Any, loop) -> None:
                 logger.info(
                     "MEDIC ladder: incident %s -> %s (%s)", incident.incident_id, outcome.tier, outcome.detail,
                 )
+
+    # Resolution lifecycle -- found by independent review (ORACLE, t_705d2709): no incident was
+    # ever durably marked resolved in production; every mission_silence incident stayed
+    # state=='detected' in the ledger forever, even long after the underlying task genuinely
+    # recovered. Runs AFTER the ladder loop above (see its own comment for why) so every incident
+    # has already had its real chance to be classified before this can remove it from
+    # ledger.active().
+    from agent.medic_resolution import resolve_recovered_mission_silence_incidents
+
+    with connect_closing() as resolution_kanban_conn:
+        resolved_this_tick = resolve_recovered_mission_silence_incidents(
+            ledger, resolution_kanban_conn, now=time.time(), thread_store=thread_store,
+        )
+    for resolved_incident in resolved_this_tick:
+        logger.info(
+            "MEDIC: incident %s resolved (task %s genuinely recovered)",
+            resolved_incident.incident_id, resolved_incident.session_id,
+        )
 
 
 def _medic_incident_relevance_check(kanban_conn: Any, *, now: Optional[float] = None):

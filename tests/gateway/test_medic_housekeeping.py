@@ -512,3 +512,105 @@ def test_housekeeping_tick_releases_the_guard_immediately_if_scheduling_itself_f
     _housekeeping_medic_tick(runner, loop=None)  # must not raise
 
     assert runner._medic_interactivity_poll_inflight is False
+
+
+# ── resolution lifecycle wiring (ORACLE's own independently-found gap, t_705d2709) ──
+
+def test_housekeeping_tick_calls_the_resolution_check(tmp_path, monkeypatch):
+    """Confirms the tick actually wires in the resolution check (the standalone function's own
+    real behavior is covered in tests/agent/test_medic_resolution.py) -- this only pins that
+    _housekeeping_medic_tick genuinely calls it every tick, not just that the function works in
+    isolation."""
+    from types import SimpleNamespace
+    from gateway.run import _housekeeping_medic_tick
+
+    _stub_medic_tick_dependencies(monkeypatch, tmp_path)
+    monkeypatch.setattr("gateway.run.safe_schedule_threadsafe", lambda coro, loop, **k: (coro.close(), None)[1])
+
+    calls = []
+    monkeypatch.setattr(
+        "agent.medic_resolution.resolve_recovered_mission_silence_incidents",
+        lambda ledger, conn, **k: calls.append(1) or [],
+    )
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    runner = SimpleNamespace(config=SimpleNamespace(medic={}))
+
+    _housekeeping_medic_tick(runner, loop=None)  # must not raise
+
+    assert calls == [1]
+
+
+def test_housekeeping_tick_runs_the_ladder_before_the_resolution_check(tmp_path, monkeypatch):
+    """Found by independent review: the fast-recovering-active-worker misclassification bug
+    (see tests/agent/test_medic_audit_report.py's own regression test for the real-world effect)
+    was caused by exactly this ordering being reversed. That test proves the CONCEPT using the
+    real agent.medic_ladder/agent.medic_resolution modules directly, but nothing previously
+    pinned the actual call order INSIDE _housekeeping_medic_tick itself -- a future accidental
+    re-reversal here would silently reintroduce the bug with no test catching it. This does, by
+    seeding a REAL incident into the real ledger file first so the ladder loop's own for-loop
+    actually has something to iterate over (an empty ledger would make advance_ladder's call site
+    unreached regardless of source order, proving nothing)."""
+    from types import SimpleNamespace
+    from gateway.run import _housekeeping_medic_tick
+    from agent.medic_incidents import IncidentLedger, TriggerObservation
+    from datetime import datetime, timezone
+
+    _stub_medic_tick_dependencies(monkeypatch, tmp_path)
+    monkeypatch.setattr("gateway.run.safe_schedule_threadsafe", lambda coro, loop, **k: (coro.close(), None)[1])
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    # Seed a real, open mission_silence incident at the exact path _housekeeping_medic_tick's own
+    # default_incident_ledger() will resolve to under HERMES_HOME.
+    ledger_path = tmp_path / "medic" / "incident-ledger.jsonl"
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    seed_ledger = IncidentLedger(ledger_path)
+    seed_ledger.observe(
+        "t_order_check",
+        TriggerObservation(
+            kind="mission_silence", provenance="kanban.task_comments.created_at+silence_timeout",
+            evidence_id="t_order_check:mission-silence", treatment_authority="report-only:no-process-action",
+        ),
+        observed_at=datetime.now(timezone.utc),
+    )
+
+    call_order = []
+    monkeypatch.setattr("agent.medic_ladder.advance_ladder", lambda *a, **k: call_order.append("ladder") or None)
+    monkeypatch.setattr(
+        "agent.medic_resolution.resolve_recovered_mission_silence_incidents",
+        lambda *a, **k: call_order.append("resolution") or [],
+    )
+    runner = SimpleNamespace(config=SimpleNamespace(medic={}))
+
+    _housekeeping_medic_tick(runner, loop=None)  # must not raise
+
+    assert call_order == ["ladder", "resolution"]
+
+
+def test_housekeeping_tick_logs_each_real_resolution(tmp_path, monkeypatch, caplog):
+    import logging
+    from types import SimpleNamespace
+    from gateway.run import _housekeeping_medic_tick
+    from agent.medic_incidents import Incident
+    from datetime import datetime, timezone
+
+    _stub_medic_tick_dependencies(monkeypatch, tmp_path)
+    monkeypatch.setattr("gateway.run.safe_schedule_threadsafe", lambda coro, loop, **k: (coro.close(), None)[1])
+
+    fake_resolved = Incident(
+        incident_id="medic-fake-1", session_id="t_fake", trigger_kind="mission_silence",
+        provenance="x", evidence_id="x", treatment_authority="report-only:no-process-action",
+        confirmation_count=1, state="resolved",
+        source_observed_at=datetime.now(timezone.utc), detected_at=datetime.now(timezone.utc),
+    )
+    monkeypatch.setattr(
+        "agent.medic_resolution.resolve_recovered_mission_silence_incidents",
+        lambda ledger, conn, **k: [fake_resolved],
+    )
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    runner = SimpleNamespace(config=SimpleNamespace(medic={}))
+
+    with caplog.at_level(logging.INFO, logger="gateway.run"):
+        _housekeeping_medic_tick(runner, loop=None)
+
+    assert "medic-fake-1" in caplog.text
+    assert "t_fake" in caplog.text

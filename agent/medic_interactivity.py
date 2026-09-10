@@ -335,6 +335,16 @@ async def _service_one_incident_thread(
         else "\n".join(f"- {item['text']}" for item in replies)
     )
 
+    # Known, accepted, narrow residual race (found by independent review verifying
+    # agent.medic_resolution's own pending-question defer fix): between the `dispatch_question`
+    # call above and the `thread_store.save(...)` below that actually records `pending_task_id`,
+    # this incident briefly LOOKS un-pending to any concurrent reader -- including
+    # agent.medic_resolution's own resolution check, which runs on a different thread and could
+    # read `thread_store.get()` in exactly this window. If independent kanban recovery evidence
+    # also exists for this same incident at that exact moment, resolution could resolve it right
+    # here, before this save ever lands -- reintroducing the orphaned-answer failure mode in a
+    # coincidence-dependent sliver too narrow to be worth a cross-module lock for. Not chased
+    # further; a real, stated, low-probability gap, not silently unacknowledged.
     from agent.medic_escalation import dispatch_question
 
     result = dispatch_question(
