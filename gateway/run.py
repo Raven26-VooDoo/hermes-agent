@@ -4590,6 +4590,99 @@ def _housekeeping_medic_tick(runner: Any, loop) -> None:
         else:
             logger.error("MEDIC Tier 0 alert could not be scheduled for incident %s (no event loop)", incident.incident_id)
 
+    # Decision 10 ladder -- act on EVERY currently-open incident (not just this tick's
+    # new_incidents), since tier progression spans many ticks (Tier 2->3 alone is a 30 minute
+    # timeout). advance_ladder() is itself already exception-safe by design; revival_handle_resolver
+    # is deliberately None -- see agent.medic_ladder's own module docstring "explicit, stated gap":
+    # stale_child detection (Milestone 3) isn't wired yet, so Tier 1 has no real trigger source
+    # live today regardless of this parameter.
+    from agent.medic_ladder import advance_ladder
+    from agent.medic_tier_progress import default_tier_progress_store
+
+    progress_store = default_tier_progress_store()
+    with connect_closing() as ladder_kanban_conn:
+        is_still_relevant = _medic_incident_relevance_check(ladder_kanban_conn)
+        for incident in ledger.active():
+            outcome = advance_ladder(
+                incident, progress_store, now=time.time(), is_still_relevant=is_still_relevant,
+            )
+            if outcome is not None:
+                logger.info(
+                    "MEDIC ladder: incident %s -> %s (%s)", incident.incident_id, outcome.tier, outcome.detail,
+                )
+
+
+def _medic_incident_relevance_check(kanban_conn: Any, *, now: Optional[float] = None):
+    """Real ``is_still_relevant`` hook for ``agent.medic_ladder.advance_ladder``.
+
+    Found by independent review, both real and serious -- confirmed with a live trace against
+    this install's own real ledger before any fix landed, using stubbed dispatch calls so nothing
+    was actually paged: the FIRST version checked ``tasks.status IN ('running','blocked')``, not
+    the actual silence condition (no comment/activity in the configured window) -- a `blocked`
+    task with a comment ten minutes ago is NOT silent anymore, but the old check still said
+    "relevant." 22 of 23 real `blocked` mission_silence tasks on this install's own board had a
+    comment within roughly the last 20 minutes and would have escalated anyway. Fixed: reuse
+    ``check_mission_silence`` itself -- the same real, already-reviewed detection function, not a
+    re-derived proxy -- computed ONCE per tick (not once per incident) and cached in this
+    closure's own scope.
+
+    Also found: every trigger kind OTHER than ``mission_silence`` (``heartbeat_loss``,
+    ``process_loss``, ``tool_guardrail``, and a stale ``eco_governance_blocked`` kind this rebuild
+    never even produces) was unconditionally treated as "relevant," with no real way to verify
+    that today. Live trace: this ledger file (``default_incident_ledger()``'s own path) is REUSED
+    from an abandoned prior MEDIC candidate build, and already contained 9 old, unrelated
+    incidents referencing dead sessions from 2026-08-25 through 2026-09-03 -- debris, not live
+    signal, but ``ledger.active()`` cannot tell the difference by construction (a resolved-or-not
+    ledger has no "which build produced this" concept). Escalating those would dispatch a Tier 2
+    page and a real Tier 3 Claude worker against a long-dead session id passed as
+    ``affected_task_id`` -- `_dispatch`'s own project_id lookup silently misses, so the worker
+    would land in an empty scratch directory with nothing real to investigate. Fixed: **only
+    ``mission_silence`` incidents advance the ladder at all today** -- every other trigger kind
+    returns `False` (not `True`) here, a deliberate fail-safe default given there is no verified,
+    tested way to confirm those are still relevant. This is a real, stated scope narrowing, not
+    silently glossed over: Tier 0 alerting still fires for every trigger kind unchanged (that path
+    doesn't go through this function at all); only automated Tier 2/3 ESCALATION is restricted to
+    the one trigger kind this install can actually verify safely today.
+    """
+    # Found by a SECOND independent review round, via a live trace against this install's own
+    # real ledger with the FIRST round's fix already applied: escalation-eligible incidents still
+    # exploded to 23 Tier 2 pages and 23 Tier 3 Claude dispatches within about an hour, just
+    # delayed rather than prevented. Root cause: `blocked` is a PERMANENT state for a task with no
+    # active worker -- a one-off comment (an ORACLE disposition note, a status check) makes it
+    # look "not silent" for a few minutes, but nothing will comment again, so it re-crosses the
+    # silence threshold and stays crossed forever. mission_silence detection watching `blocked`
+    # (Tier 0 alerting) is still correct and wanted -- VooDoo DOES want to know a task has been
+    # sitting blocked with no explanation. But automated LADDER escalation (paging a real
+    # director, dispatching a real Claude worker) against a task nobody is actively working is
+    # the wrong response: resolving a `blocked` task is a human decision (unblock it, or archive
+    # it), not something paging oracle or a Claude worker repeatedly can fix. Fixed: escalation
+    # eligibility additionally requires the task's real, current status to be `running` --
+    # `MissionSilencePulse.status` already carries this, no extra query needed.
+    from gateway.medic_watcher import check_mission_silence
+
+    now = time.time() if now is None else now
+    escalation_eligible_task_ids: Optional[set] = None
+
+    def _check(incident: Any) -> bool:
+        nonlocal escalation_eligible_task_ids
+        if incident.trigger_kind != "mission_silence":
+            return False
+        if escalation_eligible_task_ids is None:
+            try:
+                escalation_eligible_task_ids = {
+                    pulse.task_id for pulse in check_mission_silence(kanban_conn, now=now)
+                    if pulse.silent and pulse.status == "running"
+                }
+            except Exception:
+                logger.exception(
+                    "medic_ladder: relevance sweep failed; treating this tick's mission_silence "
+                    "incidents as NOT relevant (fail safe -- cannot verify, so do not escalate)",
+                )
+                escalation_eligible_task_ids = set()
+        return incident.session_id in escalation_eligible_task_ids
+
+    return _check
+
 
 def _drain_restart_safe_cron_deliveries(adapters, loop, runner=None) -> None:
     """Drain each profile's worker queue through its matching live adapters. A credential-less satellite

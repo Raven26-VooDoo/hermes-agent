@@ -224,18 +224,29 @@ def test_multiple_sessions_sorted_worst_first():
 # watchdog) -- "has anyone actually reported anything on this active mission in a reasonable
 # window." Real kanban schema, real sqlite3.
 
-def _kanban_db(tasks, comments=()):
-    """tasks: list of (id, assignee, status, started_at).
-    comments: list of (task_id, created_at)."""
+def _kanban_db(tasks, comments=(), runs=()):
+    """tasks: list of (id, assignee, status, started_at) or (id, assignee, status, started_at,
+    created_by) -- created_by defaults to NULL (not MEDIC) when the 4-tuple form is used, matching
+    the real kanban schema's own nullable created_by column.
+    comments: list of (task_id, created_at).
+    runs: list of (task_id, started_at) -- real task_runs rows (a new one per claim/re-claim in
+    the real schema); empty by default, matching every EXISTING test's real intent (no re-claim
+    history), in which case check_mission_silence's own COALESCE falls back to tasks.started_at
+    exactly as before this fix -- these tests need no changes."""
     conn = sqlite3.connect(":memory:")
     conn.execute(
-        "CREATE TABLE tasks(id TEXT PRIMARY KEY, assignee TEXT, status TEXT, started_at REAL)"
+        "CREATE TABLE tasks(id TEXT PRIMARY KEY, assignee TEXT, status TEXT, started_at REAL, created_by TEXT)"
     )
     conn.execute(
         "CREATE TABLE task_comments(id INTEGER PRIMARY KEY, task_id TEXT, created_at REAL)"
     )
-    conn.executemany("INSERT INTO tasks VALUES (?, ?, ?, ?)", tasks)
+    conn.execute(
+        "CREATE TABLE task_runs(id INTEGER PRIMARY KEY, task_id TEXT, started_at REAL)"
+    )
+    normalized = [t if len(t) == 5 else (*t, None) for t in tasks]
+    conn.executemany("INSERT INTO tasks VALUES (?, ?, ?, ?, ?)", normalized)
     conn.executemany("INSERT INTO task_comments(task_id, created_at) VALUES (?, ?)", comments)
+    conn.executemany("INSERT INTO task_runs(task_id, started_at) VALUES (?, ?)", runs)
     conn.commit()
     return conn
 
@@ -329,6 +340,122 @@ def test_multiple_tasks_sorted_worst_first():
     ])
     pulses = check_mission_silence(conn, now=1000.0, silence_after_seconds=1800.0)
     assert [p.task_id for p in pulses] == ["worst", "medium", "fresh"]
+
+
+def test_a_resumed_task_is_judged_by_its_current_run_not_stale_original_started_at():
+    """Found by independent review, a real and serious bug: tasks.started_at is written ONCE
+    (COALESCE(started_at, ?) on the very first claim) and never refreshed on a later re-claim --
+    confirmed directly against hermes_cli/kanban_db.py's own claim logic. Anchoring freshness on
+    that stale column meant the exact corrective action MEDIC's own Tier 0 alert asks a human to
+    take -- unblock and resume a stuck task -- made the task look IMMEDIATELY silent again,
+    inheriting however many days of staleness the ORIGINAL claim accrued, instead of being judged
+    by its own fresh, just-started run. Live-traced on the real install: 20 of 24 real blocked
+    tasks would have hit exactly this the moment anyone resumed them."""
+    two_weeks_ago = 1000.0
+    now = two_weeks_ago + 14 * 86400 + 60.0  # resumed, now 60s into the new run
+    conn = _kanban_db(
+        [("t_resumed", "tron", "running", two_weeks_ago)],  # tasks.started_at: the STALE original claim
+        runs=[
+            ("t_resumed", two_weeks_ago),  # the STALE prior run (the real shape found live: a
+            # resumed task carries BOTH an old, already-ended run row AND the fresh one -- a test
+            # with only the fresh row present would pass even against a naive "just take the one
+            # row" query that doesn't actually select the MOST RECENT run).
+            ("t_resumed", now - 60.0),  # the fresh re-claim, 60s ago
+        ],
+    )
+    pulses = check_mission_silence(conn, now=now, silence_after_seconds=1800.0)
+    assert pulses[0].silent is False  # a worker running for 60s is not silent
+    assert pulses[0].seconds_since_report == 60.0  # judged by the fresh run, not two weeks of staleness
+
+
+def test_a_task_with_no_run_history_still_falls_back_to_tasks_started_at():
+    """Every EXISTING test's real intent (no re-claim history) must be
+    completely unaffected by this fix -- the COALESCE falls back to
+    tasks.started_at exactly as before when task_runs has nothing for it."""
+    conn = _kanban_db([("t1", "tron", "blocked", 1000.0)])  # no runs recorded at all
+    pulses = check_mission_silence(conn, now=1000.0 + 3 * 3600, silence_after_seconds=1800.0)
+    assert pulses[0].last_reported_at == 1000.0
+    assert pulses[0].silent is True
+
+
+def test_only_the_most_recent_run_counts_not_an_earlier_one():
+    conn = _kanban_db(
+        [("t1", "tron", "running", 1000.0)],
+        runs=[("t1", 1000.0), ("t1", 5000.0), ("t1", 3000.0)],  # out of order on purpose
+    )
+    pulses = check_mission_silence(conn, now=5100.0, silence_after_seconds=1800.0)
+    assert pulses[0].last_reported_at == 5000.0
+    assert pulses[0].seconds_since_report == 100.0
+
+
+def test_corrupt_run_started_at_does_not_shadow_a_perfectly_good_tasks_started_at():
+    """Found by a second independent review round: an initial version of the run/task freshness
+    fix used SQL-level COALESCE(run, task), which only falls back on NULL, not on a merely
+    unparseable value -- a corrupt task_runs.started_at would have silently shadowed a perfectly
+    good tasks.started_at before _safe_float ever got a chance to rescue it. The exact same
+    failure class round 1 already fixed once for the started_at/comment pair, reintroduced one
+    level earlier."""
+    conn = _kanban_db(
+        [("t1", "tron", "running", 1000.0)],  # a real, valid tasks.started_at
+        runs=[("t1", "not-a-number")],  # a corrupt task_runs.started_at
+    )
+    pulses = check_mission_silence(conn, now=1000.0 + 100.0, silence_after_seconds=1800.0)
+    assert pulses[0].last_reported_at == 1000.0  # the good tasks.started_at, not discarded
+    assert pulses[0].silent is False
+
+
+def test_nan_and_inf_run_started_at_do_not_poison_the_result():
+    """Found by a fifth independent review round: SQLite's dynamic typing permits a string like
+    'nan'/'inf'/'1e999' in a REAL column, and float() parses all three successfully -- no
+    ValueError/TypeError -- so they slipped past the original _safe_float guard as real
+    candidates. nan silently suppresses detection forever (nan compares False to everything, so
+    max() with nan as a candidate never behaves as expected); inf/-inf produce a nonsensical
+    seconds_since_report that can mask real silence or permanently false-positive page a real
+    director. Same conservative 'can't prove liveness -> not silent' treatment as any other
+    corrupt value, never silently accepted as a real timestamp."""
+    for bad_value in ("nan", "inf", "-inf", "1e999"):
+        conn = _kanban_db(
+            [("t1", "tron", "running", 1000.0)],  # a real, valid fallback
+            runs=[("t1", bad_value)],
+        )
+        pulses = check_mission_silence(conn, now=1000.0 + 100.0, silence_after_seconds=1800.0)
+        assert pulses[0].last_reported_at == 1000.0, f"failed for {bad_value!r}"
+        assert pulses[0].silent is False, f"failed for {bad_value!r}"
+
+
+def test_null_tasks_started_at_with_a_real_run_row_still_judged_by_the_run():
+    """A real, reachable shape on the actual install (7 such tasks confirmed on the real board):
+    tasks.started_at is NULL but a real task_runs row exists."""
+    conn = _kanban_db(
+        [("t1", "tron", "running", None)],
+        runs=[("t1", 1000.0)],
+    )
+    pulses = check_mission_silence(conn, now=1000.0 + 100.0, silence_after_seconds=1800.0)
+    assert pulses[0].last_reported_at == 1000.0
+    assert pulses[0].silent is False
+
+
+def test_medics_own_dispatched_tasks_are_excluded_self_amplification_guard():
+    """Found by independent review of the Decision 10 ladder wiring: MEDIC's own Tier 2/3
+    dispatch creates real kanban tasks (created_by='medic') -- once claimed (running) or failed
+    (blocked), those are exactly the shape this function watches. Without this exclusion, MEDIC's
+    own remediation work going quiet for the silence threshold opens a NEW incident about itself, which the
+    ladder escalates into MORE dispatches -- a real, confirmed self-amplifying doubling loop."""
+    conn = _kanban_db([
+        ("real-task", "tron", "blocked", 100.0),
+        ("medic-dispatch", "oracle", "blocked", 100.0, "medic"),
+    ])
+    pulses = check_mission_silence(conn, now=1000.0 + 1800.0, silence_after_seconds=1800.0)
+    assert [p.task_id for p in pulses] == ["real-task"]
+
+
+def test_a_task_created_by_something_else_named_medic_like_is_not_excluded():
+    """The exclusion is an exact match on created_by='medic', not a substring
+    -- a real human/director task must never be silently swallowed by an
+    overly broad guard."""
+    conn = _kanban_db([("t1", "tron", "blocked", 100.0, "medic-helper")])
+    pulses = check_mission_silence(conn, now=1000.0 + 1800.0, silence_after_seconds=1800.0)
+    assert [p.task_id for p in pulses] == ["t1"]
 
 
 # ── run_watcher_tick: Milestone 2's connector -- signals + heartbeat/silence checks ->

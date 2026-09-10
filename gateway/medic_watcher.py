@@ -16,6 +16,7 @@ already has its own stale-child detection via ``tools/delegate_tool_child_run.py
 from __future__ import annotations
 
 import logging
+import math
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -121,7 +122,22 @@ def check_top_level_heartbeats(
 # worker/observer PID-death detection: this checks whether anyone has actually REPORTED anything
 # on an active task, not whether a process is running. Real, already-existing kanban columns:
 # task_comments.created_at (a human-readable status update) and tasks.status.
-DEFAULT_MISSION_SILENCE_SECONDS = 30 * 60  # provisional; tune against real dispatch cadence data
+# Tuned against real dispatch cadence data (2026-09-10, via independent review of the Decision 10
+# ladder wiring): a live trace of this install's own real kanban board found 6 genuinely HEALTHY,
+# zero-comment runs (completed/review_requested/reclaimed/timed_out/crashed -- normal outcomes,
+# not silent failures) that ran 30-90+ minutes without a single comment before finishing on their
+# own; average silent-but-healthy duration was ~86 minutes, max observed 5.1 hours. A 30-minute
+# threshold would have paged a real director and dispatched a real Claude worker against every one
+# of those while they were still healthily in flight. VooDoo's own original complaint (the reason
+# this signal exists at all) was framed in HOURS ("we would go several hours... until I asked"),
+# not minutes -- 90 minutes is chosen as a real, data-informed middle ground: comfortably past the
+# observed healthy-completion range, while still catching a genuinely multi-hour silence well
+# before VooDoo would otherwise have to ask. This does not eliminate false positives on a
+# legitimately slow-but-healthy multi-hour run (no static per-task threshold can, without knowing
+# in advance whether a currently-silent task is about to finish or is genuinely stuck) -- it
+# meaningfully reduces their rate relative to the original 30-minute default. Still a tuning
+# parameter, not a fixed law; adjust again as more real dispatch data accumulates.
+DEFAULT_MISSION_SILENCE_SECONDS = 90 * 60
 
 # Statuses where silence is meaningful: 'running' is active execution; 'blocked' is exactly the
 # "something went wrong" state VooDoo's complaint describes -- a blocked task with no comment
@@ -144,21 +160,42 @@ def check_mission_silence(
 ) -> list[MissionSilencePulse]:
     """Pure read: every active/blocked kanban task's reporting silence, worst-first.
 
-    ``last_reported_at`` is the most recent of the task's own ``started_at`` and its newest
+    ``last_reported_at`` is the most recent of the task's own CURRENT RUN start and its newest
     ``task_comments.created_at`` -- a task that started 2 hours ago but got a comment 5 minutes ago
-    is NOT silent; a task with zero comments ever is judged from its own start time, not treated as
-    perpetually silent or perpetually fresh. ``conn`` is any DB-API-ish connection exposing
-    ``execute`` (a real kanban ``sqlite3.Connection``, or an equivalent test double) against the
-    standard kanban schema (``tasks``, ``task_comments``).
+    is NOT silent; a task with zero comments ever is judged from its own run-start time, not
+    treated as perpetually silent or perpetually fresh. ``conn`` is any DB-API-ish connection
+    exposing ``execute`` (a real kanban ``sqlite3.Connection``, or an equivalent test double)
+    against the standard kanban schema (``tasks``, ``task_comments``, ``task_runs``).
+
+    "Current run start" is ``MAX(task_runs.started_at)`` for the task, falling back to
+    ``tasks.started_at`` only if it has never had a real run -- found by independent review, a
+    real, serious bug: ``tasks.started_at`` is written ONCE via ``COALESCE(started_at, ?)`` on the
+    task's very first claim and is NEVER refreshed on a later re-claim (confirmed directly against
+    ``hermes_cli/kanban_db.py``'s own claim logic), while ``task_runs.started_at`` genuinely IS
+    fresh per attempt (a new row every claim). Anchoring on the stale column meant the exact
+    corrective action MEDIC's own Tier 0 alert asks a human to take -- unblock and resume a stuck
+    task -- made that task look immediately silent again (inheriting however many days of staleness
+    the ORIGINAL claim accrued), escalating a Tier 2 page and a real Tier 3 Claude dispatch against
+    a worker that had been running for only minutes. Live-traced on this install's own real board:
+    20 of 24 real blocked tasks would have hit exactly this the moment anyone resumed them.
+
+    Excludes tasks MEDIC itself created (``created_by = 'medic'``) -- found by independent review
+    of the Decision 10 ladder wiring: MEDIC's own Tier 2/3 dispatch (`agent.medic_escalation`)
+    creates real kanban tasks, which -- once claimed (`running`) or failed (`blocked`) -- are
+    exactly the shape this function watches. Without this exclusion, MEDIC's own remediation work
+    going quiet for the silence threshold would open a NEW incident about itself, which the ladder would
+    escalate into MORE Tier 2/3 dispatches, a real, confirmed self-amplifying doubling loop.
     """
     now = time.time() if now is None else now
     placeholders = ",".join("?" for _ in _SILENCE_WATCHED_STATUSES)
     rows = conn.execute(
         f"""
-        SELECT t.id, t.assignee, t.status, t.started_at,
+        SELECT t.id, t.assignee, t.status,
+               (SELECT MAX(r.started_at) FROM task_runs r WHERE r.task_id = t.id) AS run_started_at,
+               t.started_at AS task_started_at,
                (SELECT MAX(c.created_at) FROM task_comments c WHERE c.task_id = t.id) AS last_comment_at
         FROM tasks t
-        WHERE t.status IN ({placeholders})
+        WHERE t.status IN ({placeholders}) AND (t.created_by IS NULL OR t.created_by != 'medic')
         """,
         _SILENCE_WATCHED_STATUSES,
     ).fetchall()
@@ -167,19 +204,41 @@ def check_mission_silence(
         if value is None:
             return None
         try:
-            return float(value)
+            parsed = float(value)
         except (TypeError, ValueError):
             return None
+        # math.isfinite, not just a successful float() parse -- found by a fifth independent
+        # review round: SQLite's dynamic typing permits a string like "nan"/"inf"/"1e999" in a
+        # REAL column, and float() parses all three successfully (no ValueError/TypeError), so
+        # they'd otherwise slip through as real candidates. nan poisons max() outright (nan
+        # compares False to everything, silently suppressing detection forever if it's the first
+        # candidate); -inf/inf produce a nonsensical seconds_since_report that can either
+        # permanently mask real silence or permanently false-positive page a real director. Same
+        # "can't prove liveness either way -> not silent" conservative treatment as any other
+        # corrupt value here, never defaults to True/silent for a data-integrity anomaly.
+        return parsed if math.isfinite(parsed) else None
 
     pulses: list[MissionSilencePulse] = []
     for row in rows:
-        task_id, assignee, status, started_at, last_comment_at = row[0], row[1], row[2], row[3], row[4]
-        # Converted independently, not as one list comprehension over both columns -- a
+        task_id, assignee, status, run_started_at, task_started_at, last_comment_at = (
+            row[0], row[1], row[2], row[3], row[4], row[5],
+        )
+        # Converted independently, not as one list comprehension/COALESCE over these columns -- a
         # comprehension aborts entirely on the FIRST bad value, discarding a perfectly good one
         # right alongside it (found by independent review: a corrupt started_at silently threw
         # away a real, valid task_comments timestamp, hiding genuine hours-long silence -- the
-        # exact failure this function exists to catch).
-        candidates = [v for v in (_safe_float(started_at), _safe_float(last_comment_at)) if v is not None]
+        # exact failure this function exists to catch). A SECOND independent review round found
+        # the SAME shadowing bug reintroduced ONE LEVEL EARLIER: an initial version of the
+        # run_started_at/task_started_at freshness fix used SQL-level COALESCE(run, task) to pick
+        # one anchor -- but SQLite's COALESCE only falls back on NULL, not on a merely-unparseable
+        # value, so a corrupt task_runs.started_at would have silently shadowed a perfectly good
+        # tasks.started_at before _safe_float ever got a chance to rescue it. Both are now
+        # selected and converted independently, alongside the comment timestamp, so any ONE
+        # corrupt column never poisons the other two real, valid candidates.
+        candidates = [
+            v for v in (_safe_float(run_started_at), _safe_float(task_started_at), _safe_float(last_comment_at))
+            if v is not None
+        ]
         if not candidates:
             pulses.append(MissionSilencePulse(task_id, assignee, status, None, None, silent=False))
             continue

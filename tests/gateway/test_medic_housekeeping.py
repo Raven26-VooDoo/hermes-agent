@@ -14,7 +14,13 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-from gateway.run import _housekeeping_medic_tick, _log_medic_tier0_outcome, _SessionDBReadProxy
+from gateway.medic_watcher import DEFAULT_MISSION_SILENCE_SECONDS
+from gateway.run import (
+    _housekeeping_medic_tick,
+    _log_medic_tier0_outcome,
+    _medic_incident_relevance_check,
+    _SessionDBReadProxy,
+)
 
 
 def test_medic_tick_is_a_true_no_op_when_not_activated(monkeypatch):
@@ -99,3 +105,266 @@ def test_log_medic_tier0_outcome_logs_visibly_on_unconfirmed_voodoo_delivery(cap
         _log_medic_tier0_outcome("medic-test-2", _RealFuture(report))
     assert "medic-test-2" in caplog.text
     assert "send_failed" in caplog.text
+
+
+def _real_kanban_conn(tasks, comments=(), runs=()):
+    """tasks: list of (id, assignee, status, started_at) or (..., created_by).
+    Same real schema/shape agent.medic_watcher.check_mission_silence itself expects -- the
+    relevance check now DELEGATES to that real function, not a re-derived proxy, so its own test
+    fixture must match that function's real schema, not a simplified stand-in. runs: list of
+    (task_id, started_at) -- real task_runs rows; empty by default (falls back to tasks.started_at,
+    matching every test that doesn't care about re-claim history)."""
+    import sqlite3
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        "CREATE TABLE tasks(id TEXT PRIMARY KEY, assignee TEXT, status TEXT, started_at REAL, created_by TEXT)"
+    )
+    conn.execute("CREATE TABLE task_comments(id INTEGER PRIMARY KEY, task_id TEXT, created_at REAL)")
+    conn.execute("CREATE TABLE task_runs(id INTEGER PRIMARY KEY, task_id TEXT, started_at REAL)")
+    normalized = [t if len(t) == 5 else (*t, None) for t in tasks]
+    conn.executemany("INSERT INTO tasks VALUES (?, ?, ?, ?, ?)", normalized)
+    conn.executemany("INSERT INTO task_comments(task_id, created_at) VALUES (?, ?)", comments)
+    conn.executemany("INSERT INTO task_runs(task_id, started_at) VALUES (?, ?)", runs)
+    conn.commit()
+    return conn
+
+
+def _incident(trigger_kind, session_id):
+    return SimpleNamespace(trigger_kind=trigger_kind, session_id=session_id, incident_id="medic-x")
+
+
+def test_relevance_check_false_for_non_mission_silence_trigger_kinds_unconditionally():
+    """Found by independent review: the FIRST version defaulted these to True (relevant) with no
+    real way to verify that -- this install's own real ledger already had 9 old incidents from an
+    abandoned prior MEDIC build (heartbeat_loss/process_loss/eco_governance_blocked, dead sessions
+    from 2026-08-25 through 2026-09-03) that would have escalated with a garbage affected_task_id.
+    Fixed: fail SAFE (do not escalate) for every trigger kind other than mission_silence, the only
+    one with a real, verified relevance check today."""
+    check = _medic_incident_relevance_check(_real_kanban_conn([]), now=1000.0)
+    assert check(_incident("heartbeat_loss", "sess-1")) is False
+    assert check(_incident("tool_guardrail", "sess-1")) is False
+    assert check(_incident("process_loss", "sess-1")) is False
+    assert check(_incident("eco_governance_blocked", "sess-1")) is False
+
+
+def test_relevance_check_true_for_a_genuinely_still_silent_running_task():
+    """Found by independent review: the FIRST version checked tasks.status
+    IN ('running','blocked'), NOT the actual silence condition -- a task
+    with a recent comment is not silent anymore. Fixed: delegate to the
+    real check_mission_silence() itself. A 'running' task (an active
+    worker that's gone quiet) is the genuinely escalation-eligible case."""
+    conn = _real_kanban_conn([("t_1", "tron", "running", 100.0)])  # no comments, started long ago
+    check = _medic_incident_relevance_check(conn, now=1000.0 + DEFAULT_MISSION_SILENCE_SECONDS)
+    assert check(_incident("mission_silence", "t_1")) is True
+
+
+def test_relevance_check_false_for_a_running_task_with_a_recent_comment(caplog):
+    """The exact real bug confirmed live on this install (round 1): a task
+    with a comment ten minutes ago is not silent anymore, but the old
+    status-only check still said 'relevant'."""
+    conn = _real_kanban_conn(
+        [("t_1", "tron", "running", 100.0)], comments=[("t_1", 1000.0 + DEFAULT_MISSION_SILENCE_SECONDS - 300.0)],  # 5 min ago
+    )
+    check = _medic_incident_relevance_check(conn, now=1000.0 + DEFAULT_MISSION_SILENCE_SECONDS)
+    assert check(_incident("mission_silence", "t_1")) is False
+
+
+def test_relevance_check_false_for_a_genuinely_silent_blocked_task():
+    """Found by a SECOND independent review round, via a live trace against
+    this install's own real ledger: a 'blocked' task is PERMANENTLY silent
+    by construction (no active worker will ever comment again), so it
+    re-crosses the silence threshold forever -- a live trace showed this
+    still produced 23 real Tier 2/3 escalations, just delayed rather than
+    prevented, with the round-1 fix alone. Resolving a blocked task is a
+    human decision (unblock it or archive it), not something automated
+    paging can fix -- must never be escalation-eligible, no matter how long
+    it's been silent. Tier 0 alerting is unaffected (out of scope for this
+    function entirely); only automated ladder escalation is restricted."""
+    conn = _real_kanban_conn([("t_1", "tron", "blocked", 100.0)])  # no comments, started long ago
+    check = _medic_incident_relevance_check(conn, now=1000.0 + 999999.0)  # arbitrarily long silence
+    assert check(_incident("mission_silence", "t_1")) is False
+
+
+def test_relevance_check_false_for_an_archived_or_done_task():
+    conn = _real_kanban_conn([("t_1", "tron", "done", 100.0)])
+    check = _medic_incident_relevance_check(conn, now=1000.0 + 999999.0)
+    assert check(_incident("mission_silence", "t_1")) is False
+
+
+def test_relevance_check_false_when_the_task_no_longer_exists_at_all():
+    check = _medic_incident_relevance_check(_real_kanban_conn([]), now=1000.0)
+    assert check(_incident("mission_silence", "t_deleted")) is False
+
+
+def test_relevance_check_is_computed_once_per_tick_not_once_per_incident():
+    """Perf/correctness: the underlying sweep (the relevance check's ONLY
+    real DB query) must run exactly once per tick (cached in the closure),
+    not once per incident evaluated."""
+    real_conn = _real_kanban_conn([("t_1", "tron", "blocked", 100.0), ("t_2", "tron", "blocked", 100.0)])
+    call_count = {"n": 0}
+
+    class _CountingConn:
+        def execute(self_inner, *a, **k):
+            call_count["n"] += 1
+            return real_conn.execute(*a, **k)
+
+    check = _medic_incident_relevance_check(_CountingConn(), now=1000.0 + DEFAULT_MISSION_SILENCE_SECONDS)
+    check(_incident("mission_silence", "t_1"))
+    check(_incident("mission_silence", "t_2"))
+    check(_incident("mission_silence", "t_1"))
+
+    assert call_count["n"] == 1
+
+
+def test_relevance_check_fails_safe_on_a_db_error():
+    """Found by independent review: the original version failed OPEN
+    (treated an unverifiable incident as relevant) -- given the confirmed
+    real bug where that exact posture let 9 pieces of ledger debris
+    escalate, the relevance check now fails SAFE instead (cannot verify ->
+    do not escalate), consistent with restricting automated escalation to
+    only what can genuinely be confirmed."""
+    class _BoomConn:
+        def execute(self, sql, params=()):
+            raise RuntimeError("db exploded")
+
+    check = _medic_incident_relevance_check(_BoomConn(), now=1000.0)
+    assert check(_incident("mission_silence", "t_1")) is False
+
+
+# ── Integration: the actual `for incident in ledger.active(): advance_ladder(...)` loop, exactly
+# as gateway/run.py's own _housekeeping_medic_tick runs it, with the REAL relevance check wired
+# in. Found by independent review: this exact combination had zero test coverage before -- only
+# its pieces were tested in isolation. This is the reproduction of the real, confirmed live bug
+# (33 real incidents, most no longer relevant, all would have escalated) with the fix applied.
+
+def test_ladder_loop_with_real_relevance_check_does_not_escalate_a_recently_commented_task(tmp_path, monkeypatch):
+    """The exact real scenario found live on this install: a 'blocked' task
+    with a recent comment must NOT escalate, even though it's an open
+    incident sitting in the ledger."""
+    from agent.medic_incidents import IncidentLedger, TriggerObservation
+    from agent.medic_ladder import TIER1_TO_TIER2_SECONDS, advance_ladder
+    from agent.medic_tier_progress import TierProgressStore
+    from datetime import datetime, timezone
+
+    ledger = IncidentLedger(tmp_path / "incidents.jsonl")
+    trigger = TriggerObservation(
+        kind="mission_silence", provenance="kanban.task_comments.created_at+silence_timeout",
+        evidence_id="t_recent:mission-silence", treatment_authority="report-only:no-process-action",
+    )
+    incident = ledger.observe("t_recent", trigger, observed_at=datetime(2026, 9, 10, 12, 0, tzinfo=timezone.utc))
+    progress_store = TierProgressStore(tmp_path / "tier-progress.jsonl")
+    now = 1000.0 + TIER1_TO_TIER2_SECONDS + 10  # well past tier1->tier2, IF it were relevant
+    conn = _real_kanban_conn(
+        [("t_recent", "tron", "blocked", 100.0)], comments=[("t_recent", now - 300.0)],  # commented 5 min ago
+    )
+    is_still_relevant = _medic_incident_relevance_check(conn, now=now)
+
+    outcomes = [
+        advance_ladder(inc, progress_store, now=now, is_still_relevant=is_still_relevant)
+        for inc in ledger.active()
+    ]
+
+    assert outcomes == [None]  # nothing escalated
+    assert progress_store.get(incident.incident_id).last_tier is None  # nothing recorded either
+
+
+def test_ladder_loop_with_real_relevance_check_does_escalate_a_genuinely_silent_running_task(tmp_path, monkeypatch):
+    """The other half of the same real scenario: a genuinely still-silent
+    RUNNING task (an active worker gone quiet -- the only status the
+    ladder may escalate, per the second review round's own fix) must still
+    escalate normally through the ladder."""
+    from agent.medic_incidents import IncidentLedger, TriggerObservation
+    from agent.medic_ladder import TIER1_TO_TIER2_SECONDS, advance_ladder
+    from agent.medic_tier_progress import TierProgressStore
+    from datetime import datetime, timezone
+
+    ledger = IncidentLedger(tmp_path / "incidents.jsonl")
+    trigger = TriggerObservation(
+        kind="mission_silence", provenance="kanban.task_comments.created_at+silence_timeout",
+        evidence_id="t_silent:mission-silence", treatment_authority="report-only:no-process-action",
+    )
+    ledger.observe("t_silent", trigger, observed_at=datetime(2026, 9, 10, 12, 0, tzinfo=timezone.utc))
+    progress_store = TierProgressStore(tmp_path / "tier-progress.jsonl")
+    now = 100.0 + DEFAULT_MISSION_SILENCE_SECONDS + 10.0  # started_at=100.0, past the silence threshold
+    conn = _real_kanban_conn([("t_silent", "tron", "running", 100.0)])  # no comments, genuinely silent
+
+    is_still_relevant = _medic_incident_relevance_check(conn, now=now)
+    first_pass = [
+        advance_ladder(inc, progress_store, now=now, is_still_relevant=is_still_relevant)
+        for inc in ledger.active()
+    ]
+    assert first_pass[0].tier == "tier1"
+
+    later = now + TIER1_TO_TIER2_SECONDS
+    conn2 = _real_kanban_conn([("t_silent", "tron", "running", 100.0)])
+    is_still_relevant2 = _medic_incident_relevance_check(conn2, now=later)
+    second_pass = [
+        advance_ladder(inc, progress_store, now=later, is_still_relevant=is_still_relevant2)
+        for inc in ledger.active()
+    ]
+    assert second_pass[0].tier == "tier2"
+
+
+def test_ladder_loop_never_escalates_a_permanently_blocked_task_across_many_ticks(tmp_path):
+    """The exact real scenario a second independent review round confirmed live on this
+    install: a 'blocked' task with no active worker re-crosses the silence threshold forever
+    (nothing will ever comment on it again), so a naive per-tick relevance check alone still let
+    23 real incidents escalate -- just delayed by 10-30 minutes rather than prevented. Simulates
+    many ticks spanning well past every ladder timeout (Tier1->2, Tier2->3, and Tier3->escalation)
+    and confirms the ladder NEVER progresses past "not relevant" for a permanently-blocked task,
+    no matter how much wall-clock time passes."""
+    from agent.medic_incidents import IncidentLedger, TriggerObservation
+    from agent.medic_ladder import TIER3_TO_ESCALATION_SECONDS, advance_ladder
+    from agent.medic_tier_progress import TierProgressStore
+    from datetime import datetime, timezone
+
+    ledger = IncidentLedger(tmp_path / "incidents.jsonl")
+    trigger = TriggerObservation(
+        kind="mission_silence", provenance="kanban.task_comments.created_at+silence_timeout",
+        evidence_id="t_blocked_forever:mission-silence", treatment_authority="report-only:no-process-action",
+    )
+    ledger.observe("t_blocked_forever", trigger, observed_at=datetime(2026, 9, 10, 12, 0, tzinfo=timezone.utc))
+    progress_store = TierProgressStore(tmp_path / "tier-progress.jsonl")
+
+    start = 100.0
+    tick_times = [start + 1800 + n * 600 for n in range(0, int(TIER3_TO_ESCALATION_SECONDS // 600) + 10)]
+    for now in tick_times:
+        conn = _real_kanban_conn([("t_blocked_forever", "tron", "blocked", start)])  # permanently blocked, never commented
+        is_still_relevant = _medic_incident_relevance_check(conn, now=now)
+        outcomes = [
+            advance_ladder(inc, progress_store, now=now, is_still_relevant=is_still_relevant)
+            for inc in ledger.active()
+        ]
+        assert outcomes == [None], f"escalated at tick now={now}"
+
+    assert progress_store.get(list(ledger.active())[0].incident_id).last_tier is None
+
+
+def test_ladder_loop_with_real_relevance_check_skips_non_mission_silence_debris(tmp_path):
+    """The other confirmed real bug: old, unrelated trigger kinds already
+    sitting in a shared ledger file (debris from an abandoned prior build)
+    must never escalate -- only mission_silence can today."""
+    from agent.medic_incidents import IncidentLedger, TriggerObservation
+    from agent.medic_ladder import advance_ladder
+    from agent.medic_tier_progress import TierProgressStore
+    from datetime import datetime, timezone
+
+    ledger = IncidentLedger(tmp_path / "incidents.jsonl")
+    trigger = TriggerObservation(
+        kind="heartbeat_loss", provenance="hermes_state.sessions.last_active",
+        evidence_id="20260825_old_session:heartbeat-loss", treatment_authority="report-only:no-process-action",
+    )
+    ledger.observe(
+        "20260825_old_session", trigger, observed_at=datetime(2026, 8, 25, 12, 0, tzinfo=timezone.utc),
+    )
+    progress_store = TierProgressStore(tmp_path / "tier-progress.jsonl")
+    conn = _real_kanban_conn([])
+    is_still_relevant = _medic_incident_relevance_check(conn, now=99999999.0)
+
+    outcomes = [
+        advance_ladder(inc, progress_store, now=99999999.0, is_still_relevant=is_still_relevant)
+        for inc in ledger.active()
+    ]
+
+    assert outcomes == [None]
