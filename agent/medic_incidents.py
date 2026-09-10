@@ -23,6 +23,7 @@ from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -30,7 +31,10 @@ import threading
 from typing import Iterator, Optional
 from uuid import uuid4
 
+from agent.medic_pulse import DEFAULT_MISSED_CYCLES_THRESHOLD
 from hermes_constants import get_hermes_home
+
+logger = logging.getLogger(__name__)
 
 
 _ALLOWED_STATES = {
@@ -166,6 +170,7 @@ _RECOVERY_EVIDENCE_BY_TRIGGER = {
     "stale_child": {"native_interruption_and_fresh_pulse"},
     "process_loss": {"fresh_process_identity"},
     "heartbeat_loss": {"fresh_healthy_pulse"},
+    "mission_silence": {"fresh_task_comment"},
 }
 
 
@@ -181,7 +186,6 @@ def observations_from_snapshot(
 ) -> list[TriggerObservation]:
     """Map every active trigger to authoritative metadata provenance."""
     observations: list[TriggerObservation] = []
-    event_by_kind = {entry.get("kind"): entry for entry in events}
     def source_time(event: Optional[dict]) -> Optional[datetime]:
         raw = (event or {}).get("ts") or (event or {}).get("timestamp")
         if raw is None:
@@ -192,7 +196,7 @@ def observations_from_snapshot(
         ):
             return datetime.fromtimestamp(float(raw), tz=timezone.utc)
         return _decode_required(str(raw))
-    guardrail = event_by_kind.get("tool_guardrail_halt")
+    guardrail_events = [entry for entry in events if entry.get("kind") == "tool_guardrail_halt"]
     if getattr(snapshot, "tool_guardrail_block", False):
         # Built from the fields agent.medic_signals.record_tool_guardrail_halt actually writes
         # (tool_name/code) -- not "site"/"event_id", which that recorder has never produced.
@@ -202,18 +206,61 @@ def observations_from_snapshot(
         # collapsed into whatever guardrail incident was already open instead of being its own
         # observation (found by independent review). tool_name+code is the real dimension two
         # distinct guardrail triggers differ on, so it's what makes them distinct incidents here.
-        tool_name = str((guardrail or {}).get("tool_name") or "")
-        code = str((guardrail or {}).get("code") or "")
-        if tool_name or code:
-            evidence_id = f"{session_id}:guardrail:{tool_name or 'unknown-tool'}:{code or 'unknown-code'}"
-            provenance = f"agent.tool_guardrails:{tool_name or 'decision-consumption'}"
-        else:
-            evidence_id = f"{session_id}:guardrail"
-            provenance = "agent.tool_guardrails:decision-consumption"
-        observations.append(TriggerObservation(
-            "tool_guardrail", provenance, evidence_id,
-            "report-only:no-process-action", source_observed_at=source_time(guardrail),
-        ))
+        #
+        # Iterate EVERY guardrail event in this batch, not just one (found by a second independent
+        # review round, once a real caller started passing more than one event per call): the
+        # original version picked a single "the" guardrail event via a kind-keyed dict, so two
+        # DIFFERENT halts (different tool, different code) arriving in the same tick silently
+        # collapsed into one observation -- and since the caller advances its own read cursor past
+        # every event in the batch regardless, the dropped one was gone for good, not merely
+        # deferred to the next tick.
+        seen_pairs: set[tuple[str, str]] = set()
+        emitted_any = False
+        for guardrail in guardrail_events:
+            tool_name = str(guardrail.get("tool_name") or "")
+            code = str(guardrail.get("code") or "")
+            pair = (tool_name, code)
+            if pair in seen_pairs:
+                continue
+            seen_pairs.add(pair)
+            if tool_name or code:
+                evidence_id = f"{session_id}:guardrail:{tool_name or 'unknown-tool'}:{code or 'unknown-code'}"
+                provenance = f"agent.tool_guardrails:{tool_name or 'decision-consumption'}"
+            else:
+                evidence_id = f"{session_id}:guardrail"
+                provenance = "agent.tool_guardrails:decision-consumption"
+            try:
+                observations.append(TriggerObservation(
+                    "tool_guardrail", provenance, evidence_id,
+                    "report-only:no-process-action", source_observed_at=source_time(guardrail),
+                ))
+            except Exception:
+                # Found by a second independent review round: without this, ONE unsafe event in
+                # the batch (an unsafe tool_name/code TriggerObservation's own validation rejects,
+                # or a malformed `ts` -- source_time()'s datetime.fromtimestamp() can raise
+                # OverflowError/OSError for an out-of-range epoch value, not just ValueError, found
+                # by a THIRD independent review round after the first attempt here only caught
+                # ValueError) raised out of the WHOLE function, not just this one event -- aborting
+                # every sibling guardrail observation in the batch AND the heartbeat_loss/
+                # mission_silence branches below for the SAME identity, even though those have
+                # nothing to do with the bad event. A real caller's batch-level cursor advance made
+                # the good, discarded observations unrecoverable, exactly the failure this loop
+                # exists to prevent for the multi-event case. Broad `except Exception`, matching
+                # Phase 1/3's own guards in gateway.medic_watcher -- this is a single untrusted
+                # event dict from a best-effort JSONL log, not a place to enumerate exception types.
+                logger.warning(
+                    "medic_incidents: dropping unsafe guardrail event for %r (tool=%r code=%r)",
+                    session_id, tool_name, code,
+                )
+                continue
+            emitted_any = True
+        if not emitted_any:
+            # Defensive fallback (no event data available at all) -- still a valid, if generic,
+            # observation rather than silently producing nothing for a real triggered signal.
+            observations.append(TriggerObservation(
+                "tool_guardrail", "agent.tool_guardrails:decision-consumption",
+                f"{session_id}:guardrail", "report-only:no-process-action",
+            ))
     if getattr(snapshot, "child_stale", False):
         observations.append(TriggerObservation(
             "stale_child", "kanban.child.updated_at+dispatch_stale_timeout",
@@ -225,7 +272,12 @@ def observations_from_snapshot(
             f"{session_id}:process-loss", "report-only:no-process-action",
         ))
     if (not getattr(snapshot, "heartbeat_ok", True)
-            and int(getattr(snapshot, "missed_heartbeat_cycles", 0)) >= 3):
+            # DEFAULT_MISSED_CYCLES_THRESHOLD, not a hardcoded 3 -- found by independent review:
+            # is_911() gates on the SAME agent.medic_pulse constant, and a literal here would
+            # silently desync from it the moment that constant is ever tuned (it's documented as a
+            # tuning parameter). Desynced, a caller could see is_911() return True while this
+            # function still returns [] for the same snapshot -- a silent no-op incident.
+            and int(getattr(snapshot, "missed_heartbeat_cycles", 0)) >= DEFAULT_MISSED_CYCLES_THRESHOLD):
         heartbeat_source = getattr(snapshot, "heartbeat_source_observed_at", None)
         observations.append(TriggerObservation(
             "heartbeat_loss", "hermes_state.sessions.last_active",
@@ -233,6 +285,21 @@ def observations_from_snapshot(
             source_observed_at=(
                 datetime.fromtimestamp(float(heartbeat_source), tz=timezone.utc)
                 if heartbeat_source is not None else None
+            ),
+        ))
+    if getattr(snapshot, "mission_silent", False):
+        # VooDoo's own direct correction, 2026-09-09: a delegated kanban task going silent for
+        # hours is the actual primary Job 1 signal -- distinct from heartbeat_loss (a SESSION's own
+        # liveness) and stale_child (a specific process). ``session_id`` here is the task_id: the
+        # ledger's own identity key is a generic string, not necessarily a real agent session, and
+        # a silently-stuck task is exactly as much an incident subject as a session is.
+        silence_source = getattr(snapshot, "heartbeat_source_observed_at", None)
+        observations.append(TriggerObservation(
+            "mission_silence", "kanban.task_comments.created_at+silence_timeout",
+            f"{session_id}:mission-silence", "report-only:no-process-action",
+            source_observed_at=(
+                datetime.fromtimestamp(float(silence_source), tz=timezone.utc)
+                if silence_source is not None else None
             ),
         ))
     return observations

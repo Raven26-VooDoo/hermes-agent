@@ -258,6 +258,138 @@ def test_snapshot_triggers_have_authoritative_provenance_and_separate_keys():
     assert by_kind["stale_child"].treatment_authority == "report-only:no-process-action"
 
 
+def test_multiple_distinct_guardrail_events_in_one_batch_each_produce_their_own_observation():
+    """Found by a second independent review round, once a real caller
+    (gateway.medic_watcher.run_watcher_tick) started passing a BATCH of
+    events per call instead of at most one: the original version picked a
+    SINGLE guardrail event via a kind-keyed dict comprehension, so two
+    DIFFERENT halts (different tool, different code) landing in the same
+    batch silently collapsed into one observation -- and since the real
+    caller advances its own read cursor past the whole batch regardless,
+    the dropped one was gone for good, not merely deferred to next time."""
+    snapshot = SimpleNamespace(
+        process_alive=True, heartbeat_ok=True, missed_heartbeat_cycles=0,
+        child_stale=False, tool_guardrail_block=True,
+    )
+    events = [
+        {"kind": "tool_guardrail_halt", "action": "block", "code": "identical_call", "tool_name": "web_search"},
+        {"kind": "tool_guardrail_halt", "action": "halt", "code": "rate_limited", "tool_name": "shell_exec"},
+    ]
+    triggers = observations_from_snapshot("sess-1", snapshot, events)
+    guardrail_triggers = [item for item in triggers if item.kind == "tool_guardrail"]
+    assert len(guardrail_triggers) == 2
+    assert {item.evidence_id for item in guardrail_triggers} == {
+        "sess-1:guardrail:web_search:identical_call", "sess-1:guardrail:shell_exec:rate_limited",
+    }
+
+
+def test_duplicate_identical_guardrail_events_in_one_batch_produce_only_one_observation():
+    """The same (tool_name, code) pair appearing twice in one batch (e.g.
+    two identical halts landing before the next tick) must not produce two
+    identical observations from a single call."""
+    snapshot = SimpleNamespace(
+        process_alive=True, heartbeat_ok=True, missed_heartbeat_cycles=0,
+        child_stale=False, tool_guardrail_block=True,
+    )
+    events = [
+        {"kind": "tool_guardrail_halt", "action": "block", "code": "identical_call", "tool_name": "web_search"},
+        {"kind": "tool_guardrail_halt", "action": "block", "code": "identical_call", "tool_name": "web_search"},
+    ]
+    triggers = observations_from_snapshot("sess-1", snapshot, events)
+    assert len([item for item in triggers if item.kind == "tool_guardrail"]) == 1
+
+
+def test_one_unsafe_guardrail_event_does_not_poison_the_rest_of_the_batch_or_other_branches():
+    """Found by a second independent review round: the per-batch loop from
+    the first fix still had no PER-EVENT isolation -- a single unsafe
+    tool_name/code (rejected by TriggerObservation's own validation) raised
+    out of the WHOLE function, aborting every sibling guardrail observation
+    in the batch AND the heartbeat_loss/mission_silence branches below for
+    the same identity, even though those have nothing to do with the bad
+    event. A real caller's batch-level cursor advance made the good,
+    discarded observations unrecoverable."""
+    snapshot = SimpleNamespace(
+        process_alive=True, heartbeat_ok=False, missed_heartbeat_cycles=3,
+        child_stale=False, tool_guardrail_block=True, mission_silent=True,
+    )
+    events = [
+        {"kind": "tool_guardrail_halt", "action": "block", "code": "x", "tool_name": "mcp:claude@drive"},  # unsafe
+        {"kind": "tool_guardrail_halt", "action": "block", "code": "identical_call", "tool_name": "web_search"},
+    ]
+    triggers = observations_from_snapshot("sess-1", snapshot, events)
+    kinds = {item.kind for item in triggers}
+    assert "heartbeat_loss" in kinds  # unaffected by the unsafe guardrail event
+    assert "mission_silence" in kinds  # unaffected by the unsafe guardrail event
+    guardrail_triggers = [item for item in triggers if item.kind == "tool_guardrail"]
+    assert len(guardrail_triggers) == 1  # the good event still produced its own observation
+    assert guardrail_triggers[0].evidence_id == "sess-1:guardrail:web_search:identical_call"
+
+
+def test_a_malformed_ts_in_one_guardrail_event_does_not_poison_the_rest_of_the_batch():
+    """Found by a THIRD independent review round: the per-event guard from
+    the second round only caught ValueError, but source_time()'s
+    datetime.fromtimestamp() raises OverflowError/OSError for an
+    out-of-range epoch value -- a real, reachable case since
+    medic/events.jsonl is explicitly documented as tolerant of corrupt
+    lines. Must be caught the same as any other unsafe event, not just the
+    ValueError case."""
+    snapshot = SimpleNamespace(
+        process_alive=True, heartbeat_ok=False, missed_heartbeat_cycles=3,
+        child_stale=False, tool_guardrail_block=True, mission_silent=True,
+    )
+    events = [
+        {
+            "kind": "tool_guardrail_halt", "action": "block", "code": "x", "tool_name": "web_search",
+            "ts": 1e300, "clock": "unix-epoch-seconds-utc",  # out of range -- OverflowError, not ValueError
+        },
+        {"kind": "tool_guardrail_halt", "action": "block", "code": "identical_call", "tool_name": "shell_exec"},
+    ]
+    triggers = observations_from_snapshot("sess-1", snapshot, events)  # must not raise
+    kinds = {item.kind for item in triggers}
+    assert "heartbeat_loss" in kinds
+    assert "mission_silence" in kinds
+    guardrail_triggers = [item for item in triggers if item.kind == "tool_guardrail"]
+    assert len(guardrail_triggers) == 1
+    assert guardrail_triggers[0].evidence_id == "sess-1:guardrail:shell_exec:identical_call"
+
+
+def test_all_guardrail_events_unsafe_still_produces_the_generic_fallback_not_nothing():
+    """If every event in the batch is unsafe, tool_guardrail_block=True still
+    means a real trigger happened -- must degrade to the generic fallback
+    observation, not silently produce zero guardrail observations for an
+    is_911-triggering signal."""
+    snapshot = SimpleNamespace(
+        process_alive=True, heartbeat_ok=True, missed_heartbeat_cycles=0,
+        child_stale=False, tool_guardrail_block=True,
+    )
+    events = [{"kind": "tool_guardrail_halt", "action": "block", "code": "x", "tool_name": "mcp:claude@drive"}]
+    triggers = observations_from_snapshot("sess-1", snapshot, events)
+    guardrail_triggers = [item for item in triggers if item.kind == "tool_guardrail"]
+    assert len(guardrail_triggers) == 1
+    assert guardrail_triggers[0].evidence_id == "sess-1:guardrail"  # generic, safe fallback
+
+
+def test_heartbeat_loss_observation_uses_the_shared_threshold_constant_not_a_hardcoded_value(monkeypatch):
+    """Found by independent review: this branch hardcoded `>= 3` instead of
+    importing agent.medic_pulse.DEFAULT_MISSED_CYCLES_THRESHOLD -- silently
+    desyncing from is_911()'s own gate the moment that constant (documented
+    as a tuning parameter) is ever actually tuned."""
+    import agent.medic_incidents as medic_incidents_module
+
+    monkeypatch.setattr(medic_incidents_module, "DEFAULT_MISSED_CYCLES_THRESHOLD", 5)
+    below_patched_threshold = SimpleNamespace(
+        process_alive=True, heartbeat_ok=False, missed_heartbeat_cycles=3,
+        child_stale=False, tool_guardrail_block=False,
+    )
+    assert observations_from_snapshot("sess-1", below_patched_threshold, []) == []
+    at_patched_threshold = SimpleNamespace(
+        process_alive=True, heartbeat_ok=False, missed_heartbeat_cycles=5,
+        child_stale=False, tool_guardrail_block=False,
+    )
+    triggers = observations_from_snapshot("sess-1", at_patched_threshold, [])
+    assert {item.kind for item in triggers} == {"heartbeat_loss"}
+
+
 def test_distinct_guardrail_triggers_on_the_same_session_get_distinct_evidence_ids():
     """The actual bug found by independent review: two DIFFERENT guardrail
     halts (different tool, different failure code) on the same session must
@@ -308,6 +440,62 @@ def test_snapshot_never_reports_dropped_trigger_kinds_even_if_flags_are_set():
     )
     triggers = observations_from_snapshot("sess-1", snapshot, [])
     assert triggers == []
+
+
+def test_mission_silence_incident_only_resolves_from_a_fresh_task_comment(tmp_path):
+    """Same evidence-appropriate-only-resolution discipline as every other
+    trigger kind -- a mission_silence incident must not be resolvable by a
+    recovery evidence kind that belongs to a different trigger."""
+    ledger = IncidentLedger(tmp_path / "incidents.jsonl")
+    incident = ledger.observe(
+        "t_abc123", _trigger(kind="mission_silence", evidence_id="t_abc123:mission-silence"),
+        observed_at=NOW,
+    )
+    ledger.transition(incident.incident_id, "reported", occurred_at=NOW)
+    with pytest.raises(ValueError, match="recovery evidence kind"):
+        ledger.resolve_with_recovery(
+            incident.incident_id, evidence_kind="fresh_healthy_pulse", evidence_id="x", observed_at=NOW,
+        )
+    resolved = ledger.resolve_with_recovery(
+        incident.incident_id, evidence_kind="fresh_task_comment", evidence_id="comment-1", observed_at=NOW,
+    )
+    assert resolved.state == "resolved"
+
+
+def test_mission_silence_snapshot_produces_a_real_observation():
+    """The actual primary Job 1 signal (VooDoo direct correction, 2026-09-09):
+    session_id here is really a task_id -- the ledger's identity key is a
+    generic string, and a silently-stuck kanban task is exactly as much an
+    incident subject as a real agent session."""
+    snapshot = SimpleNamespace(
+        process_alive=True, heartbeat_ok=True, missed_heartbeat_cycles=0,
+        child_stale=False, tool_guardrail_block=False, mission_silent=True,
+        heartbeat_source_observed_at=1000.0,
+    )
+    triggers = observations_from_snapshot("t_abc123", snapshot, [])
+    assert len(triggers) == 1
+    trigger = triggers[0]
+    assert trigger.kind == "mission_silence"
+    assert trigger.evidence_id == "t_abc123:mission-silence"
+    assert trigger.source_observed_at == datetime.fromtimestamp(1000.0, tz=timezone.utc)
+
+
+def test_mission_silence_with_no_source_timestamp_still_produces_a_valid_observation():
+    snapshot = SimpleNamespace(
+        process_alive=True, heartbeat_ok=True, missed_heartbeat_cycles=0,
+        child_stale=False, tool_guardrail_block=False, mission_silent=True,
+    )
+    triggers = observations_from_snapshot("t_abc123", snapshot, [])
+    assert triggers[0].source_observed_at is None
+
+
+def test_mission_silence_can_coexist_with_other_active_triggers_on_the_same_snapshot():
+    snapshot = SimpleNamespace(
+        process_alive=True, heartbeat_ok=True, missed_heartbeat_cycles=0,
+        child_stale=False, tool_guardrail_block=True, mission_silent=True,
+    )
+    triggers = observations_from_snapshot("t_abc123", snapshot, [])
+    assert {item.kind for item in triggers} == {"tool_guardrail", "mission_silence"}
 
 
 def test_reconcile_preserves_absent_trigger_classes_as_unresolved(tmp_path):

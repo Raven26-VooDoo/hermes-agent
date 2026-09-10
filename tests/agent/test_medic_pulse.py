@@ -74,6 +74,19 @@ def test_all_clear_never_triggers():
     assert is_911(_healthy()) is False
 
 
+def test_mission_silence_triggers_immediately_regardless_of_heartbeat():
+    """The actual primary Job 1 signal (VooDoo direct correction, 2026-09-09):
+    a delegated kanban task going silent for hours must trip is_911
+    unconditionally, same as tool_guardrail_block -- never gated behind a
+    cycle count of its own."""
+    snap = _healthy(heartbeat_ok=True, missed_heartbeat_cycles=0, mission_silent=True)
+    assert is_911(snap) is True
+
+
+def test_mission_silence_defaults_to_false_and_does_not_affect_existing_callers():
+    assert is_911(_healthy()) is False  # _healthy() never sets mission_silent explicitly
+
+
 # ── should_notify: dedup/re-notify/re-escalate cadence ──
 
 def test_should_notify_false_when_not_a_trigger():

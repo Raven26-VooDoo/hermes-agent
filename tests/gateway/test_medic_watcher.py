@@ -8,7 +8,15 @@ from __future__ import annotations
 
 import sqlite3
 
-from gateway.medic_watcher import check_mission_silence, check_top_level_heartbeats
+from agent.medic_incidents import IncidentLedger
+from agent.medic_pulse import DEFAULT_MISSED_CYCLES_THRESHOLD
+from agent.medic_signals import record_tool_guardrail_halt
+from gateway.medic_watcher import (
+    check_mission_silence,
+    check_top_level_heartbeats,
+    initial_watcher_state,
+    run_watcher_tick,
+)
 
 _HUGE_EXPIRY = 10**12  # far future -- "this session currently holds an active lease" in tests
                        # that aren't specifically exercising lease expiry/absence themselves.
@@ -321,3 +329,389 @@ def test_multiple_tasks_sorted_worst_first():
     ])
     pulses = check_mission_silence(conn, now=1000.0, silence_after_seconds=1800.0)
     assert [p.task_id for p in pulses] == ["worst", "medium", "fresh"]
+
+
+# ── run_watcher_tick: Milestone 2's connector -- signals + heartbeat/silence checks ->
+# PulseSnapshot -> is_911 -> IncidentLedger.observe, in one real tick. Real IncidentLedger (a real
+# tmp_path JSONL file), real sqlite session_db/kanban_conn (the same _db/_kanban_db helpers used
+# above), real medic_signals events (via record_tool_guardrail_halt against a real tmp_path
+# events.jsonl) -- nothing here is mocked.
+
+def test_heartbeat_stale_session_accumulates_missed_cycles_and_triggers_only_at_threshold(tmp_path, monkeypatch):
+    """The design gap this connector had to resolve: check_top_level_heartbeats is a stateless,
+    single-sweep elapsed-time read, but is_911's heartbeat gate is cycle-count-based -- the tick
+    must carry a real, session-keyed counter across calls and only trigger once it actually
+    reaches DEFAULT_MISSED_CYCLES_THRESHOLD, never sooner."""
+    monkeypatch.setattr("agent.medic_signals.get_hermes_home", lambda: tmp_path)
+    session_db = _db([("top1", None, None, 0.0)])  # never touched again -- stale every tick
+    kanban_conn = _kanban_db([])
+    ledger = IncidentLedger(tmp_path / "incidents.jsonl")
+    state = initial_watcher_state()
+
+    for tick in range(1, DEFAULT_MISSED_CYCLES_THRESHOLD):
+        result = run_watcher_tick(
+            session_db=session_db, kanban_conn=kanban_conn, ledger=ledger, state=state, now=1000.0 * tick,
+        )
+        assert result.new_incidents == (), f"must not trigger before the threshold (tick {tick})"
+        assert result.state.missed_heartbeat_cycles["top1"] == tick
+        state = result.state
+
+    result = run_watcher_tick(
+        session_db=session_db, kanban_conn=kanban_conn, ledger=ledger, state=state,
+        now=1000.0 * DEFAULT_MISSED_CYCLES_THRESHOLD,
+    )
+    assert len(result.new_incidents) == 1
+    assert result.new_incidents[0].trigger_kind == "heartbeat_loss"
+    assert result.new_incidents[0].session_id == "top1"
+
+
+def test_recovering_heartbeat_resets_missed_cycles_to_zero(tmp_path, monkeypatch):
+    monkeypatch.setattr("agent.medic_signals.get_hermes_home", lambda: tmp_path)
+    session_db = _db([("top1", None, None, 0.0)])
+    kanban_conn = _kanban_db([])
+    ledger = IncidentLedger(tmp_path / "incidents.jsonl")
+
+    result = run_watcher_tick(
+        session_db=session_db, kanban_conn=kanban_conn, ledger=ledger, state=initial_watcher_state(), now=1000.0,
+    )
+    assert result.state.missed_heartbeat_cycles["top1"] == 1
+
+    session_db.execute("UPDATE sessions SET last_activity_at = 1000.0 WHERE id = 'top1'")
+    session_db.commit()
+    result2 = run_watcher_tick(
+        session_db=session_db, kanban_conn=kanban_conn, ledger=ledger, state=result.state, now=1005.0,
+    )
+    assert result2.state.missed_heartbeat_cycles["top1"] == 0
+    assert result2.new_incidents == ()
+
+
+def test_missed_cycles_state_drops_sessions_no_longer_open(tmp_path, monkeypatch):
+    """A session that ends between ticks must not linger in the counter forever."""
+    monkeypatch.setattr("agent.medic_signals.get_hermes_home", lambda: tmp_path)
+    session_db = _db([("top1", None, None, 0.0)])
+    kanban_conn = _kanban_db([])
+    ledger = IncidentLedger(tmp_path / "incidents.jsonl")
+
+    result = run_watcher_tick(
+        session_db=session_db, kanban_conn=kanban_conn, ledger=ledger, state=initial_watcher_state(), now=1000.0,
+    )
+    assert "top1" in result.state.missed_heartbeat_cycles
+
+    session_db.execute("UPDATE sessions SET ended_at = 999.0 WHERE id = 'top1'")
+    session_db.commit()
+    result2 = run_watcher_tick(
+        session_db=session_db, kanban_conn=kanban_conn, ledger=ledger, state=result.state, now=2000.0,
+    )
+    assert result2.state.missed_heartbeat_cycles == {}
+
+
+def test_guardrail_halt_on_a_known_top_level_session_triggers_immediately(tmp_path, monkeypatch):
+    """Decision 2/Test C: a guardrail block must trigger on the very first
+    tick it's observed, never gated behind the heartbeat cycle count."""
+    monkeypatch.setattr("agent.medic_signals.get_hermes_home", lambda: tmp_path)
+    record_tool_guardrail_halt("top1", action="block", code="identical_call", tool_name="web_search", count=5)
+    session_db = _db([("top1", None, None, 1000.0)])  # healthy heartbeat
+    kanban_conn = _kanban_db([])
+    ledger = IncidentLedger(tmp_path / "incidents.jsonl")
+
+    result = run_watcher_tick(
+        session_db=session_db, kanban_conn=kanban_conn, ledger=ledger,
+        state=initial_watcher_state(now=0.0), now=1005.0,  # now=0.0: see this event, already recorded above
+    )
+    assert len(result.new_incidents) == 1
+    assert result.new_incidents[0].trigger_kind == "tool_guardrail"
+    assert result.new_incidents[0].session_id == "top1"
+    assert result.state.missed_heartbeat_cycles["top1"] == 0  # heartbeat itself was healthy
+
+
+def test_guardrail_halt_on_a_session_with_no_open_top_level_pulse_still_triggers(tmp_path, monkeypatch):
+    """A delegated child's own session (or a session that ended between the
+    halt and this tick) never appears in the top-level heartbeat sweep --
+    the guardrail circuit breaker must not be silently dropped just because
+    of that."""
+    monkeypatch.setattr("agent.medic_signals.get_hermes_home", lambda: tmp_path)
+    record_tool_guardrail_halt("child-9", action="block", code="rate_limited", tool_name="shell_exec", count=1)
+    session_db = _db([])  # child-9 never appears in the top-level sweep at all
+    kanban_conn = _kanban_db([])
+    ledger = IncidentLedger(tmp_path / "incidents.jsonl")
+
+    result = run_watcher_tick(
+        session_db=session_db, kanban_conn=kanban_conn, ledger=ledger,
+        state=initial_watcher_state(now=0.0), now=1000.0,  # now=0.0: see this event, already recorded above
+    )
+    assert len(result.new_incidents) == 1
+    assert result.new_incidents[0].session_id == "child-9"
+    assert result.new_incidents[0].trigger_kind == "tool_guardrail"
+
+
+def test_mission_silence_creates_an_incident_keyed_by_task_id(tmp_path, monkeypatch):
+    """The actual primary Job 1 signal (VooDoo direct correction) -- a
+    silently-stuck kanban task is its own incident subject, identified by
+    task_id, not by any real agent session."""
+    monkeypatch.setattr("agent.medic_signals.get_hermes_home", lambda: tmp_path)
+    session_db = _db([])
+    kanban_conn = _kanban_db([("t_stuck", "tron", "blocked", 1000.0)])
+    ledger = IncidentLedger(tmp_path / "incidents.jsonl")
+    three_hours_later = 1000.0 + 3 * 3600
+
+    result = run_watcher_tick(
+        session_db=session_db, kanban_conn=kanban_conn, ledger=ledger, state=initial_watcher_state(),
+        now=three_hours_later,
+    )
+    assert len(result.new_incidents) == 1
+    assert result.new_incidents[0].session_id == "t_stuck"
+    assert result.new_incidents[0].trigger_kind == "mission_silence"
+
+
+def test_already_open_incident_is_not_reported_as_new_again(tmp_path, monkeypatch):
+    """IncidentLedger.observe() returns the EXISTING active incident,
+    unchanged, when one's already open -- re-confirming it every tick it
+    stays open must not be reported as "new" each time."""
+    monkeypatch.setattr("agent.medic_signals.get_hermes_home", lambda: tmp_path)
+    session_db = _db([])
+    kanban_conn = _kanban_db([("t_stuck", "tron", "blocked", 1000.0)])
+    ledger = IncidentLedger(tmp_path / "incidents.jsonl")
+    now = 1000.0 + 3 * 3600
+
+    first = run_watcher_tick(
+        session_db=session_db, kanban_conn=kanban_conn, ledger=ledger, state=initial_watcher_state(), now=now,
+    )
+    assert len(first.new_incidents) == 1
+
+    second = run_watcher_tick(
+        session_db=session_db, kanban_conn=kanban_conn, ledger=ledger, state=first.state, now=now + 60,
+    )
+    assert second.new_incidents == ()
+
+
+def test_signal_cursor_advances_past_the_latest_processed_event(tmp_path, monkeypatch):
+    """read_events_since is inclusive of its own boundary timestamp -- the
+    cursor this connector carries forward must be nudged strictly past the
+    latest event actually processed, or that same event would be re-read
+    forever."""
+    monkeypatch.setattr("agent.medic_signals.get_hermes_home", lambda: tmp_path)
+    from agent.medic_signals import read_events_since
+
+    record_tool_guardrail_halt("top1", action="block", code="x", tool_name="y", count=1)
+    session_db = _db([("top1", None, None, 1000.0)])
+    kanban_conn = _kanban_db([])
+    ledger = IncidentLedger(tmp_path / "incidents.jsonl")
+
+    result = run_watcher_tick(
+        session_db=session_db, kanban_conn=kanban_conn, ledger=ledger,
+        state=initial_watcher_state(now=0.0), now=1005.0,  # now=0.0: see this event, already recorded above
+    )
+    assert len(result.new_incidents) == 1
+    assert read_events_since(result.state.last_signal_ts) == []  # the processed event is now excluded
+
+
+def test_all_clear_tick_produces_no_incidents(tmp_path, monkeypatch):
+    monkeypatch.setattr("agent.medic_signals.get_hermes_home", lambda: tmp_path)
+    session_db = _db([("top1", None, None, 999.0)])
+    kanban_conn = _kanban_db([("t1", "megamind", "running", 999.0)])
+    ledger = IncidentLedger(tmp_path / "incidents.jsonl")
+
+    result = run_watcher_tick(
+        session_db=session_db, kanban_conn=kanban_conn, ledger=ledger, state=initial_watcher_state(), now=1000.0,
+    )
+    assert result.new_incidents == ()
+
+
+def test_initial_watcher_state_default_does_not_replay_a_pre_existing_event(tmp_path, monkeypatch):
+    """Found by independent review: a bare last_signal_ts=0.0 default
+    replays medic/events.jsonl's ENTIRE history on every gateway restart --
+    a long-since-resolved incident from a months-old event would re-open as
+    brand new. initial_watcher_state()'s default must seed the real current
+    time, not zero, so a cold start only sees events from that moment
+    forward."""
+    monkeypatch.setattr("agent.medic_signals.get_hermes_home", lambda: tmp_path)
+    record_tool_guardrail_halt("old-session", action="block", code="x", tool_name="y", count=1)
+
+    state = initial_watcher_state()  # no explicit now -- the safe, real-current-time default
+    session_db = _db([])
+    kanban_conn = _kanban_db([])
+    ledger = IncidentLedger(tmp_path / "incidents.jsonl")
+
+    result = run_watcher_tick(session_db=session_db, kanban_conn=kanban_conn, ledger=ledger, state=state, now=1000.0)
+    assert result.new_incidents == ()  # the pre-existing event must not be replayed
+
+
+def test_corrupt_ledger_does_not_prevent_the_heartbeat_counter_from_advancing(tmp_path, monkeypatch):
+    """Found by independent review: reading ledger.active() FIRST meant a
+    corrupt ledger line crashed the whole tick before the cross-tick
+    heartbeat counter was ever computed. Since the counter can only reach
+    threshold by accumulating across CONSECUTIVE ticks, a repeatable ledger
+    failure would have permanently capped it at 1 forever -- heartbeat_loss
+    detection silently dead while nothing outwardly looked wrong. The
+    counter must be computed and returned regardless of ledger health."""
+    monkeypatch.setattr("agent.medic_signals.get_hermes_home", lambda: tmp_path)
+    session_db = _db([("top1", None, None, 0.0)])  # stale every tick
+    kanban_conn = _kanban_db([])
+    ledger_path = tmp_path / "incidents.jsonl"
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    ledger_path.write_text("not json at all\n", encoding="utf-8")  # a real corrupt ledger line
+    ledger = IncidentLedger(ledger_path)
+
+    result = run_watcher_tick(
+        session_db=session_db, kanban_conn=kanban_conn, ledger=ledger,
+        state=initial_watcher_state(now=0.0), now=1000.0,
+    )
+    assert result.new_incidents == ()  # can't safely dispatch against an unreadable ledger
+    assert result.state.missed_heartbeat_cycles["top1"] == 1  # but the counter still advanced correctly
+
+
+def test_multiple_distinct_guardrail_halts_in_one_tick_each_open_their_own_incident(tmp_path, monkeypatch):
+    """Integration-level version of the same fix pinned directly in
+    test_medic_incidents.py -- two different halts landing in the same tick
+    must open two distinct incidents, not silently collapse into one."""
+    monkeypatch.setattr("agent.medic_signals.get_hermes_home", lambda: tmp_path)
+    record_tool_guardrail_halt("top1", action="block", code="identical_call", tool_name="web_search", count=5)
+    record_tool_guardrail_halt("top1", action="halt", code="rate_limited", tool_name="shell_exec", count=1)
+    session_db = _db([("top1", None, None, 1000.0)])
+    kanban_conn = _kanban_db([])
+    ledger = IncidentLedger(tmp_path / "incidents.jsonl")
+
+    result = run_watcher_tick(
+        session_db=session_db, kanban_conn=kanban_conn, ledger=ledger,
+        state=initial_watcher_state(now=0.0), now=1005.0,
+    )
+    assert len(result.new_incidents) == 2
+    evidence_ids = {incident.evidence_id for incident in result.new_incidents}
+    assert evidence_ids == {
+        "top1:guardrail:web_search:identical_call", "top1:guardrail:shell_exec:rate_limited",
+    }
+
+
+def test_one_bad_event_does_not_stop_other_identities_in_the_same_tick(tmp_path, monkeypatch):
+    """Found by independent review: an unsafe tool_name/code (rejected by
+    TriggerObservation's own validation) raises INSIDE
+    observations_from_snapshot, before any ledger interaction -- this must
+    not stop every OTHER identity in the same tick from being correctly
+    evaluated and reported."""
+    monkeypatch.setattr("agent.medic_signals.get_hermes_home", lambda: tmp_path)
+    record_tool_guardrail_halt("bad-session", action="block", code="x", tool_name="mcp:claude@drive", count=1)
+    record_tool_guardrail_halt("good-session", action="block", code="identical_call", tool_name="web_search", count=1)
+    session_db = _db([])  # neither session appears in the top-level sweep -- both go via the orphan loop
+    kanban_conn = _kanban_db([])
+    ledger = IncidentLedger(tmp_path / "incidents.jsonl")
+
+    result = run_watcher_tick(
+        session_db=session_db, kanban_conn=kanban_conn, ledger=ledger,
+        state=initial_watcher_state(now=0.0), now=1000.0,
+    )
+    # Both identities get an incident: "good-session" its normal, specific one, and "bad-session"
+    # the generic fallback (its own evidence_id is now per-EVENT guarded, per a second independent
+    # review round -- the unsafe event is dropped, not the whole observation for that identity).
+    assert len(result.new_incidents) == 2
+    by_session = {incident.session_id: incident for incident in result.new_incidents}
+    assert by_session["good-session"].evidence_id == "good-session:guardrail:web_search:identical_call"
+    assert by_session["bad-session"].evidence_id == "bad-session:guardrail"  # generic, safe fallback
+
+
+def test_turn_liveness_abort_events_are_never_deleted_or_corrupted_by_a_tick(tmp_path, monkeypatch):
+    """This connector has no PulseSnapshot field or observation branch for
+    turn_liveness_abort events yet (real future work, not this milestone) --
+    they must be left unprocessed, and a tick must never delete or corrupt
+    them (read_events_since is a pure re-scan of the log, not a consuming
+    read, so a FRESH, independent read from 0.0 always sees every event
+    regardless of what this connector's own cursor does -- see the separate
+    test below for the real, narrower constraint on REUSING that cursor)."""
+    monkeypatch.setattr("agent.medic_signals.get_hermes_home", lambda: tmp_path)
+    from agent.medic_signals import read_events_since, record_turn_liveness_abort
+
+    record_turn_liveness_abort("top1", idle_seconds=650.0)
+    session_db = _db([("top1", None, None, 1000.0)])
+    kanban_conn = _kanban_db([])
+    ledger = IncidentLedger(tmp_path / "incidents.jsonl")
+
+    result = run_watcher_tick(
+        session_db=session_db, kanban_conn=kanban_conn, ledger=ledger,
+        state=initial_watcher_state(now=0.0), now=1005.0,
+    )
+    assert result.new_incidents == ()
+    assert len(read_events_since(0.0, kinds={"turn_liveness_abort"})) == 1  # still there, cursor didn't eat it
+
+
+def test_last_signal_ts_must_not_be_reused_as_a_cursor_for_a_different_kind(tmp_path, monkeypatch):
+    """Found by a second independent review round: the first fix's own
+    docstring/comment overclaimed that turn_liveness_abort events were left
+    "un-cursor-advanced" in a sense safe for a future consumer to rely on.
+    That's false -- MedicWatcherState.last_signal_ts advances to the latest
+    GUARDRAIL timestamp seen, so a turn_liveness_abort event that occurred
+    chronologically BEFORE that guardrail event ends up stranded behind the
+    new cursor value. This test locks in the real, narrower guarantee this
+    connector actually provides (the event itself is never deleted -- proven
+    by reading from a truly independent 0.0 cursor) and explicitly documents,
+    with a real reproduction, why naively reusing result.state.last_signal_ts
+    for a different kind is NOT safe and must never be done."""
+    monkeypatch.setattr("agent.medic_signals.get_hermes_home", lambda: tmp_path)
+    from agent.medic_signals import read_events_since, record_tool_guardrail_halt as record_guardrail
+    from agent.medic_signals import record_turn_liveness_abort
+
+    record_turn_liveness_abort("top1", idle_seconds=650.0)  # occurs first, chronologically earliest
+    record_guardrail("top1", action="block", code="x", tool_name="y", count=1)  # occurs second
+    session_db = _db([("top1", None, None, 1000.0)])
+    kanban_conn = _kanban_db([])
+    ledger = IncidentLedger(tmp_path / "incidents.jsonl")
+
+    result = run_watcher_tick(
+        session_db=session_db, kanban_conn=kanban_conn, ledger=ledger,
+        state=initial_watcher_state(now=0.0), now=1005.0,
+    )
+    assert len(result.new_incidents) == 1  # the guardrail halt was correctly processed
+
+    # The real, narrower guarantee: an independent, from-scratch cursor for the OTHER kind still
+    # sees its event -- this is what a real future consumer must actually do.
+    assert len(read_events_since(0.0, kinds={"turn_liveness_abort"})) == 1
+
+    # The documented hazard, reproduced: naively reusing THIS connector's own advanced cursor for
+    # the other kind incorrectly misses an event that occurred before it.
+    assert read_events_since(result.state.last_signal_ts, kinds={"turn_liveness_abort"}) == []
+
+
+def test_check_top_level_heartbeats_failure_preserves_the_counter_not_reset_to_empty(tmp_path, monkeypatch):
+    """Found by a second independent review round: the first "Phase 1 always
+    completes" fix still had an unguarded check_top_level_heartbeats() call
+    -- a real, reachable failure (a locked DB, e.g.) raised out of the whole
+    tick before new_state was ever built, discarding the counter exactly
+    like the original bug. Must be guarded, and on failure the prior
+    counter must be carried forward unchanged, not silently reset."""
+    monkeypatch.setattr("agent.medic_signals.get_hermes_home", lambda: tmp_path)
+    session_db = _db([("top1", None, None, 0.0)])
+    kanban_conn = _kanban_db([])
+    ledger = IncidentLedger(tmp_path / "incidents.jsonl")
+
+    first = run_watcher_tick(
+        session_db=session_db, kanban_conn=kanban_conn, ledger=ledger, state=initial_watcher_state(now=0.0),
+        now=1000.0,
+    )
+    assert first.state.missed_heartbeat_cycles["top1"] == 1
+
+    class _BoomSessionDB:
+        def execute(self, *a, **k):
+            raise RuntimeError("database is locked")
+
+    second = run_watcher_tick(  # must not raise
+        session_db=_BoomSessionDB(), kanban_conn=kanban_conn, ledger=ledger, state=first.state, now=1010.0,
+    )
+    assert second.new_incidents == ()
+    assert second.state.missed_heartbeat_cycles == first.state.missed_heartbeat_cycles  # preserved, not reset
+
+
+def test_check_mission_silence_failure_does_not_crash_the_tick(tmp_path, monkeypatch):
+    """Same guarding as the heartbeat check, for the same reason -- a bare
+    .execute() against a not-yet-provisioned kanban DB is a real, reachable
+    failure mode, not a hypothetical."""
+    monkeypatch.setattr("agent.medic_signals.get_hermes_home", lambda: tmp_path)
+    session_db = _db([("top1", None, None, 999.0)])
+    ledger = IncidentLedger(tmp_path / "incidents.jsonl")
+
+    class _BoomKanbanConn:
+        def execute(self, *a, **k):
+            raise RuntimeError("no such table: tasks")
+
+    result = run_watcher_tick(  # must not raise
+        session_db=session_db, kanban_conn=_BoomKanbanConn(), ledger=ledger,
+        state=initial_watcher_state(now=0.0), now=1000.0,
+    )
+    assert result.new_incidents == ()

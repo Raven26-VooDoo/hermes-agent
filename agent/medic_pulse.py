@@ -26,6 +26,13 @@ Field set corrected from the prior candidate for this rebuild's actual scope (se
   separate watchdog process observing the gateway from outside it (the same pattern
   ``supervision/independent_detector.py`` already uses for kanban workers) -- out of scope for now,
   not faked.
+- ``mission_silent`` (added building the Milestone 2 connector, 2026-09-09) is the actual primary
+  Job 1 signal per VooDoo's own direct correction: a delegated, dispatched kanban task going
+  silent for hours, independent of whether the underlying process is technically alive
+  (``gateway.medic_watcher.check_mission_silence``, real ``task_comments``/``tasks.started_at``
+  columns). Distinct from ``heartbeat_ok``/``child_stale`` -- it's about a TASK never reporting in,
+  not a SESSION's own liveness -- so it always trips ``is_911`` unconditionally, same as
+  ``tool_guardrail_block``, never gated behind a cycle count of its own.
 """
 from __future__ import annotations
 
@@ -44,7 +51,13 @@ class PulseSnapshot:
     child_stale: bool
     tool_guardrail_block: bool
     process_alive: bool
+    # The most recent real evidence timestamp behind whichever trigger THIS snapshot represents --
+    # a top-level session's last heartbeat activity for a heartbeat-shaped snapshot, or a silent
+    # kanban task's own last-reported-at for a mission_silent one. One shared field, not two,
+    # since a single snapshot only ever carries one trigger's worth of "when was this last seen
+    # healthy" evidence in this connector's design (see gateway.medic_watcher's tick function).
     heartbeat_source_observed_at: Optional[float] = None
+    mission_silent: bool = False
 
 
 @dataclass(frozen=True)
@@ -61,6 +74,8 @@ def is_911(snap: PulseSnapshot, missed_threshold: int = DEFAULT_MISSED_CYCLES_TH
     if snap.tool_guardrail_block:
         return True
     if snap.child_stale:
+        return True
+    if snap.mission_silent:
         return True
     if snap.heartbeat_ok:
         return False

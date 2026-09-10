@@ -15,9 +15,17 @@ already has its own stale-child detection via ``tools/delegate_tool_child_run.py
 """
 from __future__ import annotations
 
+import logging
 import time
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Mapping
+
+logger = logging.getLogger(__name__)
+
+from agent.medic_incidents import Incident, IncidentLedger, observations_from_snapshot
+from agent.medic_pulse import PulseSnapshot, is_911
+from agent.medic_signals import read_events_since
 
 # No time limit is ever placed on legitimately heartbeating work (locked design, Decision 2) --
 # this is purely "how long since the last confirmed sign of life," tuned against real production
@@ -183,3 +191,221 @@ def check_mission_silence(
         ))
     pulses.sort(key=lambda p: (p.seconds_since_report is None, -(p.seconds_since_report or 0)))
     return pulses
+
+
+# ── Milestone 2's connector: signals + heartbeat/silence checks -> PulseSnapshot -> is_911 ->
+# IncidentLedger.observe, in one real housekeeping-chore-shaped tick. This is where the
+# design gap flagged during Milestone 2's review is resolved: MEDIC tracks every currently-open
+# top-level session's own missed-heartbeat-cycle count independently (the ledger is already
+# session_id-keyed; that's the natural fit -- a single "current session" concept doesn't survive
+# multiple concurrently-open top-level sessions, which this install already runs). The cycle
+# counter is the one piece of state that must survive across ticks (``check_top_level_heartbeats``
+# is deliberately a stateless, single-sweep elapsed-time read); everything else here is pure,
+# recomputed fresh every tick from real, durable sources (the events log, the sessions table, the
+# kanban DB) -- there is nothing else this connector itself needs to remember.
+#
+# Deliberately NOT handled yet, stated plainly rather than silently assumed:
+#   - ``child_stale`` detection has no real source wired to it here -- that's Milestone 3's
+#     overlap-resolution work (consuming ``supervision.incident_pipeline.list_incidents()``),
+#     not yet built. A tick always reports it as False, matching agent.medic_pulse's own
+#     already-documented v1 scope for that field.
+#   - Tier 0-3 dispatch (notification, revival, escalation) is NOT triggered from here. This
+#     connector's whole job is detection -> ledger, per the plan's own Milestone 2 scope; deciding
+#     what to DO about a newly-opened incident is Milestone 6's job (needs the still-unbuilt
+#     notification path and the still-unverified "next director in chain" resolution) and must not
+#     be bolted on ahead of it on an assumption.
+
+
+@dataclass(frozen=True)
+class MedicWatcherState:
+    """The only state this connector needs to carry across housekeeping ticks.
+
+    Immutable and returned fresh each tick (never mutated in place) -- the same discipline as
+    every other MEDIC dataclass in this rebuild. A gateway restart resets it to
+    ``initial_watcher_state()``, which is correct, not a gap: a fresh process has no basis for
+    "already missed N cycles" claims about a session it hasn't observed yet, same as a
+    brand-new/never-touched session already being treated as not-stale by
+    ``check_top_level_heartbeats`` itself.
+    """
+
+    missed_heartbeat_cycles: Mapping[str, int] = field(default_factory=dict)
+    last_signal_ts: float = 0.0
+
+
+def initial_watcher_state(*, now: float | None = None) -> MedicWatcherState:
+    """Fresh state for a cold start -- no cursor persists across a gateway restart yet.
+
+    Defaults to seeding ``last_signal_ts`` with the real current time, not 0.0: found by
+    independent review, a bare 0.0 default means the FIRST tick after every restart reads
+    ``medic/events.jsonl`` from its very beginning -- for an install with real guardrail-halt
+    history, that would re-open a long-since-resolved incident from a months-old event, not just
+    re-confirm still-open ones. Pass ``now=0.0`` explicitly only when full replay is genuinely
+    wanted (e.g. a test that records a synthetic event via a real ``time.time()`` call and then
+    immediately builds state needs to see that event, which the safe default would otherwise
+    exclude).
+    """
+    return MedicWatcherState(last_signal_ts=time.time() if now is None else now)
+
+
+@dataclass(frozen=True)
+class WatcherTickResult:
+    state: MedicWatcherState
+    new_incidents: tuple[Incident, ...]
+
+
+def run_watcher_tick(
+    *,
+    session_db: Any,
+    kanban_conn: Any,
+    ledger: IncidentLedger,
+    state: MedicWatcherState,
+    now: float | None = None,
+) -> WatcherTickResult:
+    """One real housekeeping-chore tick: detect, then open (never resolve, never notify, never
+    act) any newly-triggered incidents in the durable ledger.
+
+    ``session_db``/``kanban_conn`` are passed straight through to ``check_top_level_heartbeats``/
+    ``check_mission_silence`` -- same DB-API-ish duck-typing those already require, real
+    ``SessionDB``/kanban ``sqlite3.Connection`` in production, real in-memory sqlite in tests.
+    ``ledger`` is whatever ``IncidentLedger`` the caller wants observations durably recorded
+    into (``agent.medic_incidents.default_incident_ledger()`` in production).
+
+    Returns the newly-opened incidents from THIS tick only (an incident that was already open
+    and gets re-confirmed is not "new" -- ``IncidentLedger.observe`` itself already returns the
+    existing, unchanged incident for that case) and the updated state to pass into the next tick.
+    """
+    now = time.time() if now is None else now
+    observed_at = datetime.fromtimestamp(now, tz=timezone.utc)
+    new_incidents: list[Incident] = []
+
+    # Phase 1 -- pure, no ledger interaction at all: compute the cross-tick counter state and
+    # collect every (identity, snapshot, events) that actually needs incident evaluation. This
+    # phase must ALWAYS complete and its results must ALWAYS be returned, even if phase 2/3 below
+    # fail -- found by independent review: the original version read ledger.active() FIRST, so a
+    # corrupt ledger line (a real, reachable state -- IncidentLedger._entries() raises on one) or
+    # a single unsafe event field crashed the whole tick before the counter was ever computed,
+    # silently discarding it. Since the counter can only reach DEFAULT_MISSED_CYCLES_THRESHOLD by
+    # accumulating across consecutive ticks, a repeatable failure here would have permanently
+    # capped it at 1 forever -- heartbeat_loss detection dead while nothing outwardly looked wrong
+    # (gateway/run.py's own housekeeping-chore wrapper catches and logs a raise here at DEBUG
+    # level, i.e. silently, which is exactly the failure mode MEDIC exists to catch, not lean on).
+    #
+    # Only ``tool_guardrail_halt`` events are consumed here -- ``turn_liveness_abort`` events are
+    # deliberately left unread (via the ``kinds`` filter): this connector has no PulseSnapshot
+    # field or incident-observation branch for them yet (real future work, not this milestone's
+    # scope). IMPORTANT, found by a second independent review round: ``last_signal_ts`` below is
+    # this connector's OWN, PRIVATE cursor, scoped ONLY to the kind it actually consumes -- it must
+    # NEVER be reused as a starting point for reading any other kind. Because it advances to the
+    # latest GUARDRAIL timestamp seen, a turn_liveness_abort event that occurred chronologically
+    # BEFORE that guardrail event would be incorrectly skipped if some future consumer naively
+    # started reading turn_liveness_abort events from this same cursor value. A future consumer of
+    # a different kind must maintain its own, independent cursor (starting from 0.0, or its own
+    # persisted position) -- see test_last_signal_ts_must_not_be_reused_as_a_cursor_for_a_different_kind.
+    events = read_events_since(state.last_signal_ts, kinds={"tool_guardrail_halt"})
+    events_by_session: dict[str, list[dict]] = {}
+    latest_event_ts = state.last_signal_ts
+    for event in events:
+        events_by_session.setdefault(event.get("session_id") or "", []).append(event)
+        event_ts = event.get("ts")
+        if isinstance(event_ts, (int, float)) and event_ts > latest_event_ts:
+            latest_event_ts = event_ts
+    # read_events_since's own boundary is inclusive (ts >= since_ts) -- nudged strictly past the
+    # latest ts actually seen this tick so the same boundary event isn't re-read forever.
+    next_signal_ts = latest_event_ts + 1e-6 if events else state.last_signal_ts
+
+    pending: list[tuple[str, PulseSnapshot, list[dict]]] = []
+
+    # Both real DB reads below are guarded individually -- found by a second independent review
+    # round: the first version of this "Phase 1 always completes" claim was false, since
+    # check_top_level_heartbeats/check_mission_silence each do a bare .execute() that CAN raise
+    # (a locked DB, a not-yet-provisioned kanban schema) and neither call was wrapped, so the exact
+    # same class of bug this phase split was meant to fix -- a raise discarding the whole tick's
+    # state before new_state is ever built -- was simply reachable one call earlier than before.
+    # On failure, the heartbeat counter is carried forward UNCHANGED (not reset to empty): we don't
+    # know which sessions are still open, so resetting would silently erase real progress toward
+    # DEFAULT_MISSED_CYCLES_THRESHOLD on every transient hiccup, which is worse than just skipping
+    # this tick's contribution.
+    new_missed_cycles: dict[str, int] = {}
+    try:
+        heartbeat_pulses = check_top_level_heartbeats(session_db, now=now)
+    except Exception:
+        logger.exception("medic_watcher: check_top_level_heartbeats failed this tick")
+        heartbeat_pulses = []
+        new_missed_cycles.update(state.missed_heartbeat_cycles)
+    for pulse in heartbeat_pulses:
+        prior_cycles = state.missed_heartbeat_cycles.get(pulse.session_id, 0)
+        cycles = prior_cycles + 1 if pulse.stale else 0
+        new_missed_cycles[pulse.session_id] = cycles
+        session_events = events_by_session.pop(pulse.session_id, [])
+        snapshot = PulseSnapshot(
+            heartbeat_ok=not pulse.stale,
+            missed_heartbeat_cycles=cycles,
+            child_stale=False,  # not wired yet -- see the module-level note above
+            tool_guardrail_block=any(e.get("kind") == "tool_guardrail_halt" for e in session_events),
+            process_alive=True,  # always true by construction, v1 scope (agent.medic_pulse)
+            heartbeat_source_observed_at=pulse.last_activity_at,
+        )
+        if is_911(snapshot):
+            pending.append((pulse.session_id, snapshot, session_events))
+
+    # Any remaining guardrail-halt events belong to a session with no OPEN top-level heartbeat
+    # pulse right now (a delegated child's own session, or a top-level session that ended between
+    # the halt and this tick) -- the guardrail circuit breaker is a real-time, unconditional
+    # trigger regardless of which kind of session it fired on, so it must not be silently dropped
+    # just because that session isn't in this tick's top-level heartbeat sweep.
+    for session_id, session_events in events_by_session.items():
+        if not session_id or not any(e.get("kind") == "tool_guardrail_halt" for e in session_events):
+            continue
+        snapshot = PulseSnapshot(
+            heartbeat_ok=True, missed_heartbeat_cycles=0, child_stale=False,
+            tool_guardrail_block=True, process_alive=True,
+        )
+        pending.append((session_id, snapshot, session_events))
+
+    # Mission silence -- keyed by task_id, not a session_id (the ledger's identity key is a
+    # generic string; a silently-stuck kanban task is exactly as much an incident subject as a
+    # real agent session is). This is the actual primary Job 1 signal (VooDoo direct correction).
+    # No cross-tick state of its own to preserve on failure (unlike the heartbeat counter above) --
+    # a failed read here just means no mission-silence pulses are evaluated THIS tick, guarded the
+    # same way for the same reason: this bare .execute() can raise too.
+    try:
+        silence_pulses = check_mission_silence(kanban_conn, now=now)
+    except Exception:
+        logger.exception("medic_watcher: check_mission_silence failed this tick")
+        silence_pulses = []
+    for pulse in silence_pulses:
+        if not pulse.silent:
+            continue
+        snapshot = PulseSnapshot(
+            heartbeat_ok=True, missed_heartbeat_cycles=0, child_stale=False,
+            tool_guardrail_block=False, process_alive=True, mission_silent=True,
+            heartbeat_source_observed_at=pulse.last_reported_at,
+        )
+        pending.append((pulse.task_id, snapshot, []))
+
+    new_state = MedicWatcherState(missed_heartbeat_cycles=new_missed_cycles, last_signal_ts=next_signal_ts)
+
+    # Phase 2 -- read the ledger's current open-incident set exactly once. A failure here (a
+    # corrupt ledger line, disk trouble) means we can't safely tell "new" from "already open" for
+    # ANYTHING this tick; skip incident dispatch entirely rather than guess, but Phase 1's state is
+    # still returned untouched above -- the counter keeps advancing correctly regardless.
+    try:
+        already_open_ids = {item.incident_id for item in ledger.active()}
+    except Exception:
+        logger.exception("medic_watcher: could not read incident ledger state; skipping incident dispatch this tick")
+        return WatcherTickResult(state=new_state, new_incidents=())
+
+    # Phase 3 -- per-identity, independently guarded: one bad event (e.g. an unsafe tool_name/code
+    # that TriggerObservation's own validation rejects) or one ledger write failure must not stop
+    # every OTHER identity in this same tick from being correctly evaluated and reported.
+    for identity, snapshot, identity_events in pending:
+        try:
+            for trigger in observations_from_snapshot(identity, snapshot, identity_events):
+                incident = ledger.observe(identity, trigger, observed_at=observed_at)
+                if incident is not None and incident.incident_id not in already_open_ids:
+                    already_open_ids.add(incident.incident_id)
+                    new_incidents.append(incident)
+        except Exception:
+            logger.exception("medic_watcher: incident dispatch failed for %r this tick", identity)
+
+    return WatcherTickResult(state=new_state, new_incidents=tuple(new_incidents))
