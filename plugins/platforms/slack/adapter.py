@@ -2070,6 +2070,61 @@ class SlackAdapter(BasePlatformAdapter):
                 success=False, error=str(e), retryable=_retryable,
                 retry_after=self._retry_after_from_exc(e) if _retryable else None)
 
+    async def medic_read_back(
+        self,
+        *,
+        chat_id: str,
+        message_id: str,
+        thread_id: Optional[str] = None,
+        team_id: Optional[str] = None,
+    ) -> Optional[str]:
+        """Verify an exact MEDIC delivery through Slack's own read API, returning the message's
+        REAL posted text (or ``None`` on any failure/ambiguity).
+
+        A successful ``chat.postMessage`` response (``SendResult``) is only a send receipt --
+        proof the API accepted the call, not proof the message is actually readable in the
+        intended channel/thread with the intended content. This second, independent provider call
+        fetches the real message and returns its own ``text`` field so the caller (MEDIC's own
+        delivery ledger, ``agent.medic_incidents.IncidentLedger.record_delivery``) can hash-compare
+        it against what was meant to be sent -- Decision 7's own "exact hash read-back" discipline,
+        not a bare existence check. Exceptions and ambiguous payloads fail closed (``None``),
+        never guessed at. Credentials remain encapsulated in the existing WebClient.
+        """
+        if not chat_id or not message_id:
+            return None
+        try:
+            # team_id is NOT required here (found by independent review): _get_client already
+            # degrades gracefully with team_id=None (falls back to the channel-team cache, then
+            # the primary client) -- the original hard requirement meant every env-configured home
+            # channel (HomeChannel.scope_id is None unless explicitly provisioned with team
+            # provenance) failed closed on EVERY read-back, permanently, even though the send
+            # itself worked fine through that same graceful-fallback path.
+            client = self._get_client(chat_id, team_id=team_id)
+            kwargs = {"channel": chat_id, "oldest": message_id, "latest": message_id, "inclusive": True}
+            if thread_id:
+                # No `limit: 1` here (found by independent review): conversations.replies returns
+                # the thread's PARENT message first, so a single-item cap could return only the
+                # parent and never reach the actual target reply, permanently failing read-back
+                # for every threaded home channel. History (below) has no such ordering hazard --
+                # a bare timestamp range with inclusive=True is unambiguous there.
+                kwargs["ts"] = thread_id
+                kwargs["limit"] = 100
+                response = await client.conversations_replies(**kwargs)
+            else:
+                kwargs["limit"] = 1
+                response = await client.conversations_history(**kwargs)
+            payload = _slack_response_payload(response)
+            messages = payload.get("messages")
+            if not isinstance(messages, list):
+                return None
+            for item in messages:
+                if isinstance(item, dict) and str(item.get("ts") or "") == str(message_id):
+                    return item.get("text")
+            return None
+        except Exception:
+            logger.warning("[Slack] MEDIC provider read-back failed for channel %s", chat_id, exc_info=True)
+            return None
+
     async def _post_chunks(
         self, chat_id: str, team_id: str, content: str, formatted: str, thread_ts: Optional[str]
     ) -> Any:
